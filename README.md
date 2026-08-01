@@ -1,8 +1,67 @@
-# Directed Graph Probability Agent
+# Cybersecurity Containment Graph
 
-A dependency-free Python agent that converts integer node importance scores into probabilities on a directed graph.
+An incident-response MVP that maps business assets and technical dependencies, scores their importance, traces attack paths to crown jewels, and ranks low-disruption containment actions.
 
-For each node `u`, the agent applies softmax independently across the importance scores of the nodes reached by `u`'s outgoing edges:
+The repository also retains the team's dependency-free directed probability agent in `graph_agent/`. The two components provide the foundation for graph scoring and probabilistic propagation without overwriting either teammate's work.
+
+## Why this is different
+
+The project does **not** assume that the most important node should be shut down. It separates:
+
+- **Importance:** the business and technical damage if an asset is lost or compromised.
+- **Likelihood:** vulnerability, exposure, evidence of compromise, and external reachability.
+- **Risk:** importance multiplied by likelihood.
+- **Containment value:** dangerous paths blocked per unit of operational disruption.
+
+The importance rubric is inspired by Overmind's dependency and blast-radius approach, combined with business impact and security fundamentals. It is not an official Overmind scoring framework.
+
+## Run the interactive graph
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+The default incident starts at the suspected developer workstation. Hover over nodes and edges, inspect paths to crown jewels, then compare candidate containment actions.
+
+## Importance rubric
+
+| Factor | Weight | Scale |
+|---|---:|---:|
+| Business criticality | 30% | Human-entered 0–5 |
+| Data sensitivity | 20% | Human-entered 0–5 |
+| Availability requirement | 15% | Human-entered 0–5 |
+| Dependency influence | 15% | Calculated from PageRank and betweenness |
+| Irreplaceability/recovery difficulty | 10% | Human-entered 0–5 |
+| Privilege/trust level | 10% | Human-entered 0–5 |
+
+The weighted score is normalized to 0–100. Keeping importance separate from likelihood avoids the dangerous conclusion that a critical identity provider or primary database should automatically be disconnected.
+
+## What can be a graph node?
+
+- User devices, servers, routers, gateways, and OT/IoT devices
+- Applications, APIs, containers, VMs, and Kubernetes resources
+- Users, service accounts, roles, tokens, and identity providers
+- Databases, object stores, queues, backups, and sensitive datasets
+- AWS, Azure, GCP, SaaS, on-prem, and edge resources
+- Security controls such as EDR, firewalls, SIEM, DNS, and monitoring
+
+Relationships are typed and directed: `can_connect_to`, `authenticates_to`, `administers`, `trusts`, `controls`, `depends_on`, `replicates_to`, `supplies_code_to`, and more. Every attack-capable edge can carry propagation probability, protocol, blockability, and disruption cost.
+
+## Sponsor-aligned architecture
+
+- **Overmind:** import real cloud/Kubernetes resources and dependency relationships; use blast-radius ideas to enrich structural importance.
+- **Ossprey Security:** turn malicious or suspicious open-source packages into supply-chain signals on repositories, CI runners, images, and deployed services.
+- **Supabase:** persist asset and relationship tables, incident snapshots, and analyst decisions. A starter schema is in `supabase/schema.sql`.
+- **Modal:** run large path searches, Monte Carlo propagation simulations, or batch risk recomputation as scalable Python jobs.
+
+The initial MVP stays local and deterministic so it can be demonstrated without sponsor credentials. Integrations can replace or enrich the sample JSON without changing the core engine.
+
+## Directed probability agent
+
+`graph_agent` converts integer node importance scores into probabilities on a directed graph. For each node `u`, it applies softmax independently across the importance scores of the nodes reached by `u`'s outgoing edges:
 
 ```text
 P(u → v) = exp(importance[v] / temperature)
@@ -10,80 +69,49 @@ P(u → v) = exp(importance[v] / temperature)
            Σ exp(importance[w] / temperature), for every u → w
 ```
 
-Edges are strictly directional. `A → B` does not imply `B → A`. If both directions exist, they must both be declared. Sink and isolated nodes have no outgoing probabilities.
-
-The implementation subtracts the largest logit before exponentiating, preventing overflow for very large importance values.
-
-## Usage
-
-Python 3.9 or newer is required. There are no runtime dependencies.
-
-Create a graph file:
-
-```json
-{
-  "nodes": {
-    "A": 2,
-    "B": 5,
-    "C": 3
-  },
-  "edges": [
-    ["A", "B"],
-    ["A", "C"],
-    ["C", "A"]
-  ]
-}
-```
-
-Run the agent:
+Edges remain directional. Sink and isolated nodes have no outgoing probabilities. Run it with:
 
 ```bash
-python3 -m graph_agent graph.json -o probability-graph.json
+python -m graph_agent graph.json -o probability-graph.json
 ```
 
-Output:
+Example input:
 
 ```json
 {
-  "directed": true,
-  "temperature": 1.0,
   "nodes": {"A": 2, "B": 5, "C": 3},
-  "transitions": [
-    {"source": "A", "target": "B", "probability": 0.8807970779778823},
-    {"source": "A", "target": "C", "probability": 0.11920292202211755},
-    {"source": "C", "target": "A", "probability": 1.0}
-  ]
+  "edges": [["A", "B"], ["A", "C"], ["C", "A"]
 }
 ```
 
-The two probabilities leaving `A` sum to 1. Because `B` has no outgoing edges, it has no transition. `C` has only one outgoing edge, so `P(C → A) = 1`.
+Use `--temperature 2` to flatten the transition distribution or a value below `1` to favor higher-importance targets more strongly.
 
-### Temperature
+## Project layout
 
-Use a temperature below `1` to favor higher-importance targets more strongly, or above `1` to flatten the distribution:
-
-```bash
-python3 -m graph_agent graph.json -o result.json --temperature 2
-```
-
-The input can optionally contain `"directed": true`. Explicitly undirected input is rejected.
-
-## Python API
-
-```python
-from graph_agent import GraphProbabilityAgent
-
-agent = GraphProbabilityAgent(
-    nodes={"A": 2, "B": 5, "C": 3},
-    edges=[("A", "B"), ("A", "C"), ("C", "A")],
-)
-
-for edge in agent.run():
-    print(edge.source, edge.target, edge.probability)
+```text
+app.py                         Streamlit graph and incident UI
+data/sample_topology.json      Cross-cloud example topology
+src/models.py                  Validated asset and relationship models
+src/graph_engine.py            Scoring, attack paths, blast radius, actions
+graph_agent/                   Teammate's softmax probability engine and CLI
+supabase/schema.sql            Optional persistence schema
+tests/                         Tests for both engines
 ```
 
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+pip install -r requirements-dev.txt
+pytest -q
+python -m unittest discover -s tests -v
 ```
+
+## Next competition milestones
+
+1. Add CSV/JSON import and an analyst form for nodes and connections.
+2. Feed calculated importance into `graph_agent` to estimate candidate transition probabilities.
+3. Import Overmind infrastructure snapshots or source output.
+4. Ingest Ossprey supply-chain findings as likelihood evidence.
+5. Persist incident snapshots and feedback in Supabase.
+6. Run probabilistic blast-radius simulations on Modal.
+7. Add operational dependency constraints so essential services, quorum, logging, and forensic access remain available.
