@@ -5,7 +5,25 @@
     "description": "A finance laptop can encrypt shared files and propagate toward ERP and backup infrastructure.",
     "default_compromised": "finance-laptop",
     "expected_min_paths": 3,
-    "attack_theme": "ransomware"
+    "attack_theme": "ransomware",
+    "triage": {
+      "knowledge_items": [
+        {"id":"finance-session","kind":"session","subject":"finance-laptop","exposed_by":["finance-laptop","vpn-gateway"],"discoverability":0.9,"sensitivity":0.8},
+        {"id":"branch-route","kind":"route","subject":"vpn-gateway","exposed_by":["finance-laptop","vpn-gateway"],"discoverability":0.8,"sensitivity":0.7},
+        {"id":"finance-documents","kind":"data_object","subject":"finance-share","exposed_by":["finance-laptop","finance-share"],"discoverability":0.95,"sensitivity":1.0},
+        {"id":"backup-credential","kind":"credential","subject":"backup-controller","exposed_by":["finance-share","backup-controller"],"discoverability":0.6,"sensitivity":1.0},
+        {"id":"edr-visibility","kind":"defensive_control","subject":"edr-console","exposed_by":["finance-laptop","finance-share"],"discoverability":0.5,"sensitivity":0.8}
+      ],
+      "observations": [
+        {"id":"rw-001","observed_at":"2026-08-01T10:00:00Z","source":"azure-defender","event_type":"session_use","entity_ids":["finance-laptop","vpn-gateway"],"confidence":0.94,"severity":5,"evidence_uri":"fixture://azure/rw-001","metadata":{"duration_seconds":900}},
+        {"id":"rw-002","observed_at":"2026-08-01T10:04:00Z","source":"azure-defender","event_type":"data_modified","entity_ids":["finance-share"],"confidence":0.99,"severity":5,"evidence_uri":"fixture://azure/rw-002","metadata":{"duration_seconds":300,"files_changed":240}},
+        {"id":"rw-003","observed_at":"2026-08-01T10:06:00Z","source":"azure-sentinel","event_type":"route_discovery","entity_ids":["vpn-gateway"],"confidence":0.78,"severity":3,"evidence_uri":"fixture://sentinel/rw-003","metadata":{"duration_seconds":180}}
+      ],
+      "integrity_findings": [
+        {"id":"integrity-finance-1","subject":"finance-share","path":"quarterly/ledger.xlsx","status":"modified","expected_sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","actual_sha256":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","evidence_uri":"fixture://evidence/finance-ledger","clean_version_uri":"fixture://clean/finance-ledger","evidence_copy_preserved":true}
+      ],
+      "ground_truth":{"learned_items":["finance-session","branch-route","finance-documents"]}
+    }
   },
   "nodes": [
     {"id":"internet","name":"Public Internet","kind":"external","business_function":"External access","business_criticality":0,"data_sensitivity":0,"availability_requirement":0,"irreplaceability":0,"privilege_level":0,"exposure":5,"provider":"external"},

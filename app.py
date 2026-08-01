@@ -2,8 +2,7 @@
 
 import json
 import os
-from dataclasses import dataclass
-from html import escape
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +12,21 @@ from streamlit.components.v1 import html as render_html
 
 from src import ContainmentGraph, ContainmentPlan, ContainmentPlanner, IncidentBelief
 from src.datasets import discover_datasets
-from src.supabase_store import SupabaseConfigurationError, SupabaseGraphStore
+from src.triage import (
+    InMemoryCaseStore,
+    ProposalStatus,
+    SimulationResponseExecutor,
+    TriageAgent,
+    TriagePolicy,
+    TriageSafetyError,
+    incident_from_graph,
+)
+from src.triage_integrations import FixtureSignalSource
+from src.triage_store import SupabaseTriageStore
+from src.supabase_store import (
+    SupabaseConfigurationError,
+    SupabaseGraphStore,
+)
 
 
 ROOT = Path(__file__).parent
@@ -259,6 +272,23 @@ def render_network(
     render_html(network.generate_html(), height=640, scrolling=False)
 
 
+def triage_runtime(engine: ContainmentGraph, selected: str) -> tuple[TriageAgent, str]:
+    """Return one isolated simulation runtime per scenario and selected origin."""
+    scenario_id = str(engine.metadata.get("id", "scenario"))
+    key = f"triage-runtime:{scenario_id}:{selected}"
+    if key not in st.session_state:
+        incident_id = f"incident-{scenario_id}-{selected}"
+        incident = incident_from_graph(engine, incident_id=incident_id)
+        incident.compromised_node = selected
+        store = InMemoryCaseStore()
+        store.add(incident)
+        st.session_state[key] = TriageAgent(
+            store,
+            executor=SimulationResponseExecutor(),
+        )
+    return st.session_state[key], f"incident-{scenario_id}-{selected}"
+
+
 st.set_page_config(page_title="Containment Graph", page_icon="🛡️", layout="wide")
 st.sidebar.markdown("### Topology data")
 dataset = choose_dataset()
@@ -377,8 +407,10 @@ metric_columns[3].metric(
     uncertainty_tab,
     paths_tab,
     inventory_tab,
-    dataset_tab,
-    model_tab,
+    debug_tab,
+    triage_tab,
+    supabase_tab,
+    rubric_tab,
 ) = st.tabs(
     [
         "Graph",
@@ -386,8 +418,10 @@ metric_columns[3].metric(
         "Inferred intrusion",
         "Worst-case paths",
         "Asset inventory",
-        "Dataset",
-        "Model",
+        "Dataset debug",
+        "Post-containment triage",
+        "Supabase",
+        "Importance rubric",
     ]
 )
 
@@ -486,12 +520,248 @@ with dataset_tab:
         file_name=f"{dataset.dataset_id}.json",
         mime="application/json",
     )
+
+with triage_tab:
+    st.markdown("#### Deny · deceive · devalue · recover")
+    st.caption(
+        "Deterministic simulation only. Evidence and containment gates apply before assessment; "
+        "every response requires analyst approval and no external system is changed."
+    )
+    triage_agent, triage_incident_id = triage_runtime(engine, selected)
+    triage_incident = triage_agent.store.get(triage_incident_id)
+    status_columns = st.columns(4)
+    status_columns[0].metric("Phase", triage_incident.phase.value.replace("_", " ").title())
+    status_columns[1].metric("Evidence preserved", "Yes" if triage_incident.evidence_preserved else "No")
+    status_columns[2].metric("Containment verified", "Yes" if triage_incident.containment_verified else "No")
+    status_columns[3].metric("Observations", len(triage_incident.observations))
+
+    workflow_columns = st.columns(4)
+    if workflow_columns[0].button(
+        "1. Preserve evidence",
+        disabled=triage_incident.evidence_preserved,
+        key=f"preserve:{triage_incident_id}",
+    ):
+        snapshot = json.dumps(engine.to_dict(), sort_keys=True).encode("utf-8")
+        triage_agent.preserve_evidence(
+            triage_incident_id,
+            f"fixture://evidence/{triage_incident_id}",
+            hashlib.sha256(snapshot).hexdigest(),
+        )
+        st.rerun()
+    if workflow_columns[1].button(
+        "2. Verify containment",
+        disabled=not triage_incident.evidence_preserved or triage_incident.containment_verified,
+        key=f"containment:{triage_incident_id}",
+    ):
+        triage_agent.verify_containment(triage_incident_id, verified=True)
+        st.rerun()
+    replay_events = list((engine.metadata.get("triage") or {}).get("observations", ()))
+    if workflow_columns[2].button(
+        "3. Ingest replay signals",
+        disabled=not replay_events,
+        key=f"signals:{triage_incident_id}",
+    ):
+        source = FixtureSignalSource(triage_incident_id, replay_events)
+        accepted = triage_agent.ingest(triage_incident_id, source.fetch())
+        st.success(f"Accepted {accepted} new redacted observation(s).")
+    if workflow_columns[3].button(
+        "4. Assess and propose",
+        disabled=not (
+            triage_incident.evidence_preserved and triage_incident.containment_verified
+        ),
+        key=f"assess:{triage_incident_id}",
+    ):
+        try:
+            triage_agent.assess(triage_incident_id)
+            triage_agent.propose(triage_incident_id, TriagePolicy(max_actions=8))
+        except TriageSafetyError as exc:
+            st.error(str(exc))
+        st.rerun()
+
+    assessment = triage_incident.latest_assessment
+    if assessment:
+        st.markdown("##### Attacker-knowledge belief")
+        st.caption(
+            f"Posterior expected loss: {assessment.expected_loss:.2f}. Probabilities combine "
+            "reachable attack paths and sensor evidence with a noisy-OR model."
+        )
+        st.dataframe(
+            [
+                {
+                    "knowledge": item.item_id,
+                    "kind": item.kind.value,
+                    "subject": engine.assets[item.subject].name if item.subject in engine.assets else item.subject,
+                    "learned_probability": item.learned_probability,
+                    "validity": item.validity.value,
+                    "evidence": ", ".join(item.evidence_ids) or "graph inference",
+                }
+                for item in sorted(
+                    assessment.beliefs,
+                    key=lambda value: value.learned_probability,
+                    reverse=True,
+                )
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
+        timeline_column, integrity_column = st.columns(2)
+        with timeline_column:
+            st.markdown("##### Evidence timeline")
+            if assessment.timeline:
+                st.dataframe(
+                    [
+                        {
+                            "time": item.observed_at.isoformat(),
+                            "event": item.summary,
+                            "MITRE tactic": item.mitre_tactic,
+                        }
+                        for item in assessment.timeline
+                    ],
+                    width="stretch",
+                    hide_index=True,
+                )
+            else:
+                st.info("No replay observations loaded; assessment uses graph evidence only.")
+        with integrity_column:
+            st.markdown("##### Data-integrity findings")
+            if assessment.integrity_findings:
+                st.dataframe(
+                    [
+                        {
+                            "subject": item.subject,
+                            "path": item.path,
+                            "status": item.status,
+                            "clean version": bool(item.clean_version_uri),
+                            "evidence copy": item.evidence_copy_preserved,
+                        }
+                        for item in assessment.integrity_findings
+                    ],
+                    width="stretch",
+                    hide_index=True,
+                )
+            else:
+                st.success("No modeled integrity difference in this replay.")
+
+    if triage_incident.proposals:
+        st.markdown("##### Ranked response proposals")
+        st.dataframe(
+            [
+                {
+                    "action": item.action_type,
+                    "target": item.target,
+                    "risk reduction": item.expected_risk_reduction,
+                    "loss after": item.expected_loss_after,
+                    "information gain": item.information_gain,
+                    "operational impact": item.operational_impact,
+                    "reversible": item.reversible,
+                    "status": item.status.value,
+                }
+                for item in triage_incident.proposals.values()
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+        for proposal in triage_incident.proposals.values():
+            with st.expander(f"{proposal.action_type} · {proposal.target} · {proposal.status.value}"):
+                st.write(proposal.explanation)
+                st.caption(f"Dry run: {proposal.dry_run_summary}")
+                st.caption(
+                    "Affected graph: "
+                    + (", ".join(proposal.affected_dependencies) or "target only")
+                )
+                st.code("\n".join(f"✓ {item}" for item in proposal.preconditions), language=None)
+                st.write(f"**Rollback:** {proposal.rollback}")
+                st.write(f"**Verification:** {proposal.verification_query}")
+                action_columns = st.columns(4)
+                if action_columns[0].button("Dry run", key=f"dry:{proposal.id}"):
+                    preview = triage_agent.dry_run(triage_incident_id, proposal.id)
+                    (st.success if preview.allowed else st.warning)(preview.summary)
+                if action_columns[1].button(
+                    "Approve",
+                    disabled=(
+                        proposal.status is not ProposalStatus.PROPOSED
+                        or triage_incident.phase.value != "awaiting_approval"
+                    ),
+                    key=f"approve:{proposal.id}",
+                ):
+                    triage_agent.approve(triage_incident_id, proposal.id, "demo-analyst")
+                    st.rerun()
+                if action_columns[2].button(
+                    "Execute simulation",
+                    disabled=proposal.status is not ProposalStatus.APPROVED or not proposal.reversible,
+                    key=f"execute:{proposal.id}",
+                ):
+                    triage_agent.execute(triage_incident_id, proposal.id)
+                    st.rerun()
+                if action_columns[3].button(
+                    "Verify",
+                    disabled=proposal.status is not ProposalStatus.EXECUTED,
+                    key=f"verify:{proposal.id}",
+                ):
+                    triage_agent.verify(triage_incident_id, proposal.id)
+                    st.rerun()
+
+    if triage_incident.phase.value == "monitoring":
+        st.info("The verified action is in monitoring. Only an analyst can close the incident.")
+        if st.button("Resolve as demo analyst", key=f"resolve:{triage_incident_id}"):
+            triage_agent.resolve(triage_incident_id, "demo-analyst")
+            st.rerun()
+
+    if triage_incident.action_events:
+        with st.expander("Append-only action audit"):
+            st.dataframe(triage_incident.action_events, width="stretch", hide_index=True)
+
+with supabase_tab:
+    st.markdown("#### Supabase persistence")
     st.caption(
         "Changing the dataset rebuilds the topology and Bayesian belief. Planner control "
         "values are retained; an invalid alert node resets to the dataset default."
     )
+    try:
+        store = store or configured_store()
+    except SupabaseConfigurationError:
+        st.info(
+            "Not configured. Add `SUPABASE_URL` and `SUPABASE_SECRET_KEY` to "
+            "`.streamlit/secrets.toml` or your environment."
+        )
+    else:
+        st.success("Supabase credentials are configured.")
+        if st.button(
+            "Replace this scenario in Supabase",
+            help="Deletes and recreates rows only for this scenario ID.",
+        ):
+            try:
+                result = store.replace_graph(engine)
+                st.success(
+                    f"Stored {result['assets']} assets and "
+                    f"{result['relationships']} relationships."
+                )
+            except Exception as exc:
+                st.error(f"Supabase write failed: {exc}")
+        if st.button(
+            "Store redacted triage case",
+            disabled=triage_incident.latest_assessment is None,
+            help="Stores hashes, evidence pointers, beliefs, proposals, and audit events; never raw evidence.",
+        ):
+            try:
+                result = SupabaseTriageStore(store.client).save_case(triage_incident)
+                st.success(
+                    f"Stored triage case {result['incident_id']} with "
+                    f"{result['observations']} observation(s) and "
+                    f"{result['proposals']} proposal(s)."
+                )
+            except Exception as exc:
+                st.error(
+                    "Triage persistence failed. Store the scenario first and apply the expanded "
+                    f"schema. Details: {exc}"
+                )
+        try:
+            st.dataframe(store.list_scenarios(), width="stretch", hide_index=True)
+        except Exception as exc:
+            st.error(f"Could not list scenarios: {exc}")
 
-with model_tab:
+with rubric_tab:
     st.markdown(
         r"""
 ### One integrated model
