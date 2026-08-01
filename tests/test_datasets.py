@@ -84,6 +84,20 @@ def test_flagship_dataset_exercises_a_complex_enterprise_topology() -> None:
     assert len(graph.incident_paths("ci-orchestrator", max_paths=20)) >= 12
 
 
+def test_ransomware_session_knowledge_targets_a_session_entity() -> None:
+    graph = ContainmentGraph.from_json(
+        ROOT / "data" / "scenarios" / "ransomware_branch_office.json"
+    )
+    session_item = next(
+        item
+        for item in graph.metadata["triage"]["knowledge_items"]
+        if item["kind"] == "session"
+    )
+
+    assert session_item["subject"] == "finance-vpn-session"
+    assert graph.assets[session_item["subject"]].resolved_entity_type == "session"
+
+
 @pytest.mark.parametrize(
     ("duplicate_id", "duplicate_name", "message"),
     [

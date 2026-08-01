@@ -1557,7 +1557,12 @@ class TriageAgent:
         stable_key = hashlib.sha256(f"{incident.id}|{action_type}|{target}".encode("utf-8")).hexdigest()
         proposal_id = f"act-{stable_key[:12]}"
         control = assessment.entity_control_beliefs.get(belief_entity_id or target)
-        supporting = control.supporting_evidence if control else tuple(sorted(set(evidence_ids)))
+        supporting = tuple(
+            sorted(
+                set(evidence_ids)
+                | (set(control.supporting_evidence) if control else set())
+            )
+        )
         contradicting = control.contradicting_evidence if control else ()
         width = (
             control.upper_90 - control.lower_90
@@ -1662,6 +1667,8 @@ class TriageAgent:
             # Keep blocked recovery plans visible, but execution will reject
             # them and the UI labels their unmet precondition.
             return True
+        if not proposal.evidence_ids and not proposal.supporting_evidence:
+            return False
         if proposal.calibration_status is CalibrationStatus.UNVALIDATED:
             return False
         if (

@@ -144,3 +144,16 @@ def test_scoped_session_action_is_available_without_critical_service_shutdown() 
         for item in proposals
     )
     assert 1 <= len(agent.store.get(incident_id).recommended_bundle) <= 3
+
+
+def test_disruptive_recommendations_require_action_linked_evidence() -> None:
+    _graph, agent, incident_id = identity_agent()
+    agent.assess(incident_id)
+    proposals = agent.propose(incident_id, TriagePolicy(max_actions=20))
+
+    disruptive = [item for item in proposals if item.disruptive and item.reversible]
+    assert disruptive
+    assert all(
+        item.evidence_ids or item.supporting_evidence
+        for item in disruptive
+    )

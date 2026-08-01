@@ -10,21 +10,21 @@
       "prior_calibration_status": "synthetic-calibrated",
       "edge_calibration_status": "synthetic-calibrated",
       "initial_alert_entities": ["finance-laptop"],
-      "candidate_entry_entities": ["finance-laptop", "vpn-gateway"],
+      "candidate_entry_entities": ["finance-laptop", "finance-vpn-session", "vpn-gateway"],
       "sensor_profiles": [
         {"source":"azure-defender","event_type":"session_use","true_positives":94,"false_positives":5,"true_negatives":195,"false_negatives":6,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"},
         {"source":"azure-defender","event_type":"data_modified","true_positives":98,"false_positives":2,"true_negatives":198,"false_negatives":2,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"},
         {"source":"azure-sentinel","event_type":"route_discovery","true_positives":78,"false_positives":15,"true_negatives":185,"false_negatives":22,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"}
       ],
       "knowledge_items": [
-        {"id":"finance-session","kind":"session","subject":"finance-laptop","exposed_by":["finance-laptop","vpn-gateway"],"discoverability":0.9,"sensitivity":0.8},
+        {"id":"finance-session","kind":"session","subject":"finance-vpn-session","exposed_by":["finance-vpn-session","finance-laptop","vpn-gateway"],"discoverability":0.9,"sensitivity":0.8},
         {"id":"branch-route","kind":"route","subject":"vpn-gateway","exposed_by":["finance-laptop","vpn-gateway"],"discoverability":0.8,"sensitivity":0.7},
         {"id":"finance-documents","kind":"data_object","subject":"finance-share","exposed_by":["finance-laptop","finance-share"],"discoverability":0.95,"sensitivity":1.0},
         {"id":"backup-credential","kind":"credential","subject":"backup-controller","exposed_by":["finance-share","backup-controller"],"discoverability":0.6,"sensitivity":1.0},
         {"id":"edr-visibility","kind":"defensive_control","subject":"edr-console","exposed_by":["finance-laptop","finance-share"],"discoverability":0.5,"sensitivity":0.8}
       ],
       "observations": [
-        {"id":"rw-001","observed_at":"2026-08-01T10:00:00Z","source":"azure-defender","event_type":"session_use","entity_ids":["finance-laptop","vpn-gateway"],"confidence":0.94,"severity":5,"evidence_uri":"fixture://azure/rw-001","metadata":{"duration_seconds":900}},
+        {"id":"rw-001","observed_at":"2026-08-01T10:00:00Z","source":"azure-defender","event_type":"session_use","entity_ids":["finance-vpn-session","finance-laptop","vpn-gateway"],"confidence":0.94,"severity":5,"evidence_uri":"fixture://azure/rw-001","metadata":{"duration_seconds":900}},
         {"id":"rw-002","observed_at":"2026-08-01T10:04:00Z","source":"azure-defender","event_type":"data_modified","entity_ids":["finance-share"],"confidence":0.99,"severity":5,"evidence_uri":"fixture://azure/rw-002","metadata":{"duration_seconds":300,"files_changed":240}},
         {"id":"rw-003","observed_at":"2026-08-01T10:06:00Z","source":"azure-sentinel","event_type":"route_discovery","entity_ids":["vpn-gateway"],"confidence":0.78,"severity":3,"evidence_uri":"fixture://sentinel/rw-003","metadata":{"duration_seconds":180}}
       ],
@@ -37,6 +37,8 @@
   "nodes": [
     {"id":"internet","name":"Public Internet","kind":"external","business_function":"External access","business_criticality":0,"data_sensitivity":0,"availability_requirement":0,"irreplaceability":0,"privilege_level":0,"exposure":5,"provider":"external"},
     {"id":"finance-laptop","name":"Finance Laptop","kind":"device","business_function":"Finance operations","business_criticality":4,"data_sensitivity":4,"availability_requirement":3,"irreplaceability":2,"privilege_level":2,"vulnerability_score":9.1,"exposure":4,"compromise_confidence":0.94,"status":"confirmed","provider":"on-prem"},
+    {"id":"finance-account","name":"Finance User Account","kind":"account","entity_type":"account","business_function":"Finance operations","business_criticality":3,"data_sensitivity":3,"availability_requirement":3,"irreplaceability":2,"privilege_level":2,"vulnerability_score":0,"exposure":2,"provider":"SaaS"},
+    {"id":"finance-vpn-session","name":"Finance VPN Session","kind":"session","entity_type":"session","business_function":"Remote finance access","business_criticality":2,"data_sensitivity":3,"availability_requirement":2,"irreplaceability":1,"privilege_level":2,"vulnerability_score":0,"exposure":3,"provider":"Azure"},
     {"id":"vpn-gateway","name":"Branch VPN Gateway","kind":"network","business_function":"Remote connectivity","business_criticality":4,"data_sensitivity":2,"availability_requirement":5,"irreplaceability":3,"privilege_level":4,"vulnerability_score":6.7,"exposure":5,"provider":"Azure"},
     {"id":"identity-provider","name":"Corporate Identity Provider","kind":"identity_service","business_function":"Authentication","business_criticality":5,"data_sensitivity":4,"availability_requirement":5,"irreplaceability":5,"privilege_level":5,"vulnerability_score":3.2,"exposure":4,"provider":"SaaS"},
     {"id":"finance-share","name":"Finance File Share","kind":"storage","business_function":"Financial documents","business_criticality":5,"data_sensitivity":5,"availability_requirement":4,"irreplaceability":4,"privilege_level":3,"vulnerability_score":7.6,"exposure":2,"crown_jewel":true,"provider":"on-prem"},
@@ -48,6 +50,9 @@
   ],
   "edges": [
     {"source":"internet","target":"vpn-gateway","relationship":"can_connect_to","attack_probability":0.30,"blockable":true,"disruption_cost":5,"protocol":"HTTPS","description":"Public remote-access surface"},
+    {"source":"finance-account","target":"finance-vpn-session","relationship":"creates","attack_probability":0.75,"blockable":true,"disruption_cost":1,"protocol":"OIDC","description":"Account creates a scoped VPN session"},
+    {"source":"finance-vpn-session","target":"finance-laptop","relationship":"used_from","attack_probability":0.82,"blockable":true,"disruption_cost":1,"protocol":"Device binding","description":"VPN session is used from the finance laptop"},
+    {"source":"finance-vpn-session","target":"vpn-gateway","relationship":"authenticates_to","attack_probability":0.72,"blockable":true,"disruption_cost":1,"protocol":"TLS","description":"Revoke only the compromised VPN session"},
     {"source":"finance-laptop","target":"vpn-gateway","relationship":"authenticates_to","attack_probability":0.72,"blockable":true,"disruption_cost":1,"protocol":"TLS","description":"Revoke the compromised user's VPN session"},
     {"source":"vpn-gateway","target":"identity-provider","relationship":"trusts","attack_probability":0.24,"blockable":false,"disruption_cost":5,"protocol":"OIDC","description":"Core identity trust"},
     {"source":"finance-laptop","target":"finance-share","relationship":"can_connect_to","attack_probability":0.91,"blockable":true,"disruption_cost":1,"protocol":"SMB","description":"Block SMB from the affected endpoint"},

@@ -41,7 +41,38 @@ def run(path: Path) -> dict[str, object]:
     return {
         "incident_id": incident.id,
         "phase": incident.phase.value,
+        "simulation_only": incident.simulation_only,
+        "calibration_status": assessment.calibration_status.value,
         "expected_loss": assessment.expected_loss,
+        "risk_loss_score": assessment.risk_loss_score,
+        "recommended_bundle": list(incident.recommended_bundle),
+        "entity_control_beliefs": {
+            entity_id: {
+                "raw_belief_score": belief.raw_belief_score,
+                "posterior_mean": belief.posterior_mean,
+                "lower_90": belief.lower_90,
+                "upper_90": belief.upper_90,
+                "calibration_status": belief.calibration_status.value,
+                "control_state": belief.control_state.value,
+                "supporting_evidence": belief.supporting_evidence,
+                "contradicting_evidence": belief.contradicting_evidence,
+            }
+            for entity_id, belief in assessment.entity_control_beliefs.items()
+        },
+        "incident_hypotheses": [
+            {
+                "id": item.id,
+                "label": item.label,
+                "target_entities": item.target_entities,
+                "raw_belief_score": item.raw_belief_score,
+                "posterior_mean": item.posterior_mean,
+                "calibration_status": item.calibration_status.value,
+                "attribution": item.attribution,
+                "supporting_evidence": item.supporting_evidence,
+                "contradicting_evidence": item.contradicting_evidence,
+            }
+            for item in assessment.incident_hypotheses
+        ],
         "knowledge": [
             {
                 "item_id": item.item_id,
@@ -60,9 +91,21 @@ def run(path: Path) -> dict[str, object]:
                 "action": item.action_type,
                 "target": item.target,
                 "risk_reduction": item.expected_risk_reduction,
+                "risk_reduction_score": item.risk_reduction_score,
                 "operational_impact": item.operational_impact,
                 "reversible": item.reversible,
+                "disruptive": item.disruptive,
                 "status": item.status.value,
+                "calibration_status": item.calibration_status.value,
+                "evidence_ids": item.evidence_ids,
+                "supporting_evidence": item.supporting_evidence,
+                "contradicting_evidence": item.contradicting_evidence,
+                "uncertainty_width": item.uncertainty_width,
+                "lower_control_bound": item.lower_control_bound,
+                "affected_dependencies": item.affected_dependencies,
+                "preconditions": item.preconditions,
+                "rollback": item.rollback,
+                "verification_query": item.verification_query,
             }
             for item in proposals
         ],
