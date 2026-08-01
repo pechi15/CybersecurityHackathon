@@ -1275,9 +1275,7 @@ st.sidebar.markdown("#### Detection")
 detected = st.sidebar.selectbox(
     "Alert detected at",
     candidate_ids,
-    format_func=lambda node_id: (
-        f"{engine.assets[node_id].name} · {engine.assets[node_id].status}"
-    ),
+    format_func=lambda node_id: engine.assets[node_id].name,
     key="detected_node",
 )
 st.sidebar.caption(

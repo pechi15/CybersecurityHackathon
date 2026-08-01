@@ -29,6 +29,10 @@ def test_dashboard_switches_every_bundled_scenario() -> None:
     app = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
 
     assert app.selectbox(key="local_dataset").value == "Flagship enterprise compromise"
+    assert all(
+        " · " not in option
+        for option in app.selectbox(key="detected_node").options
+    )
 
     for dataset_name, expected_detected in expected_defaults.items():
         app.selectbox(key="local_dataset").select(dataset_name)
