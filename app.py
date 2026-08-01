@@ -13,7 +13,6 @@ from typing import Any
 import networkx as nx
 import streamlit as st
 from pyvis.network import Network
-from streamlit.components.v1 import html as render_html
 
 from src import ContainmentGraph, ContainmentPlan, ContainmentPlanner, IncidentBelief
 from src.datasets import discover_datasets
@@ -94,6 +93,13 @@ RESPONSE_POSTURES = {
         "description": "Avoid disruptive controls unless their modeled risk reduction is substantial.",
     },
 }
+NETWORK_VIEW_OPTIONS = (
+    "Model decision",
+    "Contained / blocked",
+    "Still operational",
+    "Residual attack graph",
+)
+CONTAINED_REACH_THRESHOLD = 0.05
 
 
 def apply_styles() -> None:
@@ -180,6 +186,12 @@ def apply_styles() -> None:
             color: #64748b;
             font-size: 0.78rem;
         }
+        .cg-pill-featured {
+            color: #0f766e;
+            font-weight: 750;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+        }
         .cg-pill + .cg-pill::before {
             content: "·";
             margin-right: 0.7rem;
@@ -243,6 +255,18 @@ class DatasetContext:
     label: str
     description: str
     revision: str = ""
+
+
+@dataclass(frozen=True)
+class AttackExposure:
+    """Posterior reachability remaining in one attack-graph state."""
+
+    node_probability: dict[str, float]
+    edge_probability: dict[tuple[str, str], float]
+
+    @property
+    def expected_newly_reachable_assets(self) -> float:
+        return sum(self.node_probability.values())
 
 
 @st.cache_resource
@@ -389,7 +413,7 @@ def wrap_node_label(value: str, width: int = 18, max_lines: int = 3) -> str:
 
 
 def directed_levels(engine: ContainmentGraph) -> dict[str, int]:
-    """Assign stable left-to-right levels, collapsing cycles before layering."""
+    """Assign compact left-to-right levels, collapsing cycles before layering."""
     attack_graph = engine.attack_graph()
     if not attack_graph:
         return {}
@@ -399,12 +423,406 @@ def directed_levels(engine: ContainmentGraph) -> dict[str, int]:
         for component in generation:
             for node_id in condensed.nodes[component]["members"]:
                 levels[str(node_id)] = level
+
+    # Observability-only sinks are absent from the attack graph. Leaving them
+    # at level zero sends telemetry lines back across the entire topology.
+    for node_id in sorted(engine.assets):
+        if attack_graph.degree(node_id) != 0:
+            continue
+        incoming_sources = [
+            edge.source
+            for edge in engine.relationships
+            if edge.target == node_id and edge.source != node_id
+        ]
+        if incoming_sources:
+            levels[node_id] = 1 + max(
+                levels.get(source, 0)
+                for source in incoming_sources
+            )
+
+    # Long attack chains remain directional but are compacted into at most
+    # nine visual columns so the initial fitted view remains readable.
+    largest_level = max(levels.values(), default=0)
+    maximum_display_level = 8
+    if largest_level > maximum_display_level:
+        levels = {
+            node_id: round(level * maximum_display_level / largest_level)
+            for node_id, level in levels.items()
+        }
     return levels
 
 
 def relationship_label(value: str) -> str:
     """Convert stored relationship identifiers into compact edge labels."""
     return value.replace("_", " ").strip().lower()
+
+
+def attack_exposure(
+    engine: ContainmentGraph,
+    belief: IncidentBelief,
+    *,
+    quarantined_nodes: frozenset[str] = frozenset(),
+    cut_edges: frozenset[tuple[str, str]] = frozenset(),
+) -> AttackExposure:
+    """Calculate posterior residual reachability after one defender decision."""
+    residual_graph = engine.attack_graph().copy()
+    residual_graph.remove_nodes_from(
+        node_id for node_id in quarantined_nodes if node_id in residual_graph
+    )
+    residual_graph.remove_edges_from(
+        edge for edge in cut_edges if residual_graph.has_edge(*edge)
+    )
+    node_probability = {node_id: 0.0 for node_id in engine.assets}
+    edge_probability = {
+        (str(source), str(target)): 0.0
+        for source, target in residual_graph.edges()
+    }
+
+    for state, state_probability in belief.posterior.items():
+        compromised = {
+            str(node_id) for node_id in state.compromised_nodes
+        }
+        active_footholds = compromised.union({str(state.current_node)})
+        reachable = set(active_footholds)
+        for foothold in active_footholds:
+            if foothold in residual_graph:
+                reachable.update(nx.descendants(residual_graph, foothold))
+
+        for node_id in reachable.difference(compromised, quarantined_nodes):
+            if node_id in node_probability:
+                node_probability[node_id] += state_probability
+
+        for source, target in residual_graph.edges():
+            edge = (str(source), str(target))
+            if source in reachable and target not in compromised:
+                edge_probability[edge] += state_probability
+
+    return AttackExposure(
+        node_probability=node_probability,
+        edge_probability=edge_probability,
+    )
+
+
+def contained_assets(
+    plan: ContainmentPlan,
+    baseline_exposure: AttackExposure,
+    residual_exposure: AttackExposure,
+) -> set[str]:
+    """Return quarantined assets and assets made fully unreachable by the plan."""
+    protected = {
+        node_id
+        for node_id, baseline_probability in baseline_exposure.node_probability.items()
+        if baseline_probability >= CONTAINED_REACH_THRESHOLD
+        and residual_exposure.node_probability.get(node_id, 0.0) <= 1e-9
+    }
+    return protected.union(plan.quarantined_nodes)
+
+
+def visible_segment_components(
+    engine: ContainmentGraph,
+    segment_nodes: set[str],
+    visible_nodes: set[str],
+    relationships: list[Any] | None = None,
+) -> list[list[str]]:
+    """Group visible segment assets into connected enclosure regions."""
+    included_nodes = segment_nodes.intersection(visible_nodes)
+    included_relationships = (
+        list(engine.relationships)
+        if relationships is None
+        else relationships
+    )
+    component_graph = nx.Graph()
+    component_graph.add_nodes_from(included_nodes)
+    component_graph.add_edges_from(
+        (edge.source, edge.target)
+        for edge in included_relationships
+        if edge.source in included_nodes and edge.target in included_nodes
+    )
+    components = [
+        sorted(component)
+        for component in nx.connected_components(component_graph)
+    ]
+    return sorted(components, key=lambda component: (-len(component), component))
+
+
+def segment_backbone_edges(
+    components: list[list[str]],
+    relationships: list[Any],
+    levels: dict[str, int],
+) -> list[tuple[str, str]]:
+    """Return a low-crossing spanning backbone for a visual availability mesh."""
+    relationships_by_pair: dict[tuple[str, str], tuple[int, str, str]] = {}
+    for edge in sorted(
+        relationships,
+        key=lambda item: (item.source, item.target, item.relationship),
+    ):
+        pair = tuple(sorted((edge.source, edge.target)))
+        level_span = abs(levels.get(edge.source, 0) - levels.get(edge.target, 0))
+        backward_penalty = int(
+            levels.get(edge.target, 0) <= levels.get(edge.source, 0)
+        )
+        candidate = (level_span + backward_penalty, edge.source, edge.target)
+        current = relationships_by_pair.get(pair)
+        if current is None or candidate < current:
+            relationships_by_pair[pair] = candidate
+
+    backbone: set[tuple[str, str]] = set()
+    for component in components:
+        component_nodes = set(component)
+        component_graph = nx.Graph()
+        component_graph.add_nodes_from(component_nodes)
+        for pair, (weight, source, target) in sorted(relationships_by_pair.items()):
+            if source not in component_nodes or target not in component_nodes:
+                continue
+            component_graph.add_edge(
+                source,
+                target,
+                weight=weight,
+            )
+        spanning_tree = nx.minimum_spanning_tree(component_graph, weight="weight")
+        backbone.update(
+            tuple(sorted((str(source), str(target))))
+            for source, target in spanning_tree.edges()
+        )
+    return sorted(backbone)
+
+
+def containment_boundary_overlay(
+    network_html: str,
+    components: list[list[str]],
+) -> str:
+    """Inject a vis-network canvas layer enclosing each contained component."""
+    if not components:
+        return network_html
+    component_json = json.dumps(components).replace("</", "<\\/")
+    overlay = f"""
+<script id="containment-boundary-overlay">
+(function () {{
+    const containmentSegments = {component_json};
+    const drawRoundedRectangle = function (ctx, x, y, width, height, radius) {{
+        const right = x + width;
+        const bottom = y + height;
+        ctx.beginPath();
+        ctx.moveTo(x + radius, y);
+        ctx.lineTo(right - radius, y);
+        ctx.quadraticCurveTo(right, y, right, y + radius);
+        ctx.lineTo(right, bottom - radius);
+        ctx.quadraticCurveTo(right, bottom, right - radius, bottom);
+        ctx.lineTo(x + radius, bottom);
+        ctx.quadraticCurveTo(x, bottom, x, bottom - radius);
+        ctx.lineTo(x, y + radius);
+        ctx.quadraticCurveTo(x, y, x + radius, y);
+        ctx.closePath();
+    }};
+
+    network.on("beforeDrawing", function (ctx) {{
+        containmentSegments.forEach(function (nodeIds, segmentIndex) {{
+            const positions = network.getPositions(nodeIds);
+            const points = nodeIds
+                .map(function (nodeId) {{ return positions[nodeId]; }})
+                .filter(Boolean);
+            if (!points.length) return;
+
+            const xValues = points.map(function (point) {{ return point.x; }});
+            const yValues = points.map(function (point) {{ return point.y; }});
+            const left = Math.min.apply(null, xValues) - 102;
+            const right = Math.max.apply(null, xValues) + 102;
+            const top = Math.min.apply(null, yValues) - 72;
+            const bottom = Math.max.apply(null, yValues) + 72;
+
+            ctx.save();
+            drawRoundedRectangle(ctx, left, top, right - left, bottom - top, 18);
+            ctx.fillStyle = "rgba(15, 118, 110, 0.065)";
+            ctx.fill();
+            ctx.strokeStyle = "rgba(15, 118, 110, 0.78)";
+            ctx.lineWidth = 2;
+            ctx.setLineDash([10, 7]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = "#0f766e";
+            ctx.font = "600 12px Arial, system-ui, sans-serif";
+            ctx.textBaseline = "bottom";
+            const label = containmentSegments.length > 1
+                ? "CONTAINED SEGMENT " + (segmentIndex + 1)
+                : "CONTAINED SEGMENT";
+            ctx.fillText(label, left + 14, top - 8);
+            ctx.restore();
+        }});
+    }});
+    network.redraw();
+}})();
+</script>
+"""
+    return network_html.replace("</body>", f"{overlay}\n</body>")
+
+
+def availability_mesh_overlay(
+    network_html: str,
+    components: list[list[str]],
+    operational_edges: list[tuple[str, str]],
+) -> str:
+    """Inject a canvas mesh around assets and links that remain operational."""
+    if not components:
+        return network_html
+    component_json = json.dumps(components).replace("</", "<\\/")
+    edge_json = json.dumps(operational_edges).replace("</", "<\\/")
+    overlay = f"""
+<script id="availability-mesh-overlay">
+(function () {{
+    const availableMeshSegments = {component_json};
+    const availableMeshEdges = {edge_json};
+    const availableMeshNodeIds = availableMeshSegments.flat();
+    const drawMeshRectangle = function (ctx, x, y, width, height, radius) {{
+        const right = x + width;
+        const bottom = y + height;
+        ctx.beginPath();
+        ctx.moveTo(x + radius, y);
+        ctx.lineTo(right - radius, y);
+        ctx.quadraticCurveTo(right, y, right, y + radius);
+        ctx.lineTo(right, bottom - radius);
+        ctx.quadraticCurveTo(right, bottom, right - radius, bottom);
+        ctx.lineTo(x + radius, bottom);
+        ctx.quadraticCurveTo(x, bottom, x, bottom - radius);
+        ctx.lineTo(x, y + radius);
+        ctx.quadraticCurveTo(x, y, x + radius, y);
+        ctx.closePath();
+    }};
+
+    network.on("beforeDrawing", function (ctx) {{
+        const positions = network.getPositions(availableMeshNodeIds);
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = "rgba(3, 105, 161, 0.075)";
+        ctx.lineWidth = 42;
+        availableMeshEdges.forEach(function (edge) {{
+            const source = positions[edge[0]];
+            const target = positions[edge[1]];
+            if (!source || !target) return;
+            ctx.beginPath();
+            ctx.moveTo(source.x, source.y);
+            ctx.lineTo(target.x, target.y);
+            ctx.stroke();
+        }});
+
+        availableMeshSegments.forEach(function (nodeIds, segmentIndex) {{
+            const points = nodeIds
+                .map(function (nodeId) {{ return positions[nodeId]; }})
+                .filter(Boolean);
+            if (!points.length) return;
+
+            points.forEach(function (point) {{
+                drawMeshRectangle(ctx, point.x - 96, point.y - 62, 192, 124, 22);
+                ctx.fillStyle = "rgba(3, 105, 161, 0.045)";
+                ctx.fill();
+                ctx.strokeStyle = "rgba(3, 105, 161, 0.42)";
+                ctx.lineWidth = 1.5;
+                ctx.setLineDash([3, 7]);
+                ctx.stroke();
+            }});
+
+            const left = Math.min.apply(
+                null,
+                points.map(function (point) {{ return point.x; }})
+            ) - 96;
+            const top = Math.min.apply(
+                null,
+                points.map(function (point) {{ return point.y; }})
+            ) - 72;
+            ctx.setLineDash([]);
+            ctx.fillStyle = "#0369a1";
+            ctx.font = "600 12px Arial, system-ui, sans-serif";
+            ctx.textBaseline = "bottom";
+            const label = availableMeshSegments.length > 1
+                ? "AVAILABLE MESH " + (segmentIndex + 1)
+                : "AVAILABLE MESH";
+            ctx.fillText(label, left + 12, top - 8);
+        }});
+        ctx.restore();
+    }});
+    network.redraw();
+}})();
+</script>
+"""
+    return network_html.replace("</body>", f"{overlay}\n</body>")
+
+
+def network_display_scope(
+    engine: ContainmentGraph,
+    planner: ContainmentPlanner,
+    belief: IncidentBelief,
+    plan: ContainmentPlan,
+    temperature: float,
+    view_mode: str,
+    residual_exposure: AttackExposure,
+    contained: set[str],
+) -> tuple[set[str], list[Any]]:
+    """Return the nodes and relationships visible in one response-plan view."""
+    if view_mode not in NETWORK_VIEW_OPTIONS:
+        raise ValueError(f"Unknown network view: {view_mode}")
+
+    quarantined = plan.quarantined_nodes
+
+    def is_explicit_cut(edge: Any) -> bool:
+        return (
+            (edge.source, edge.target) in plan.cut_edges
+            and planner.transition_for_relationship(
+                edge,
+                temperature=temperature,
+            )
+            is not None
+        )
+
+    if view_mode == "Model decision":
+        return set(engine.assets), list(engine.relationships)
+
+    if view_mode == "Still operational":
+        visible_nodes = set(engine.assets).difference(quarantined)
+        visible_edges = [
+            edge
+            for edge in engine.relationships
+            if edge.source in visible_nodes
+            and edge.target in visible_nodes
+            and not is_explicit_cut(edge)
+        ]
+        return visible_nodes, visible_edges
+
+    if view_mode == "Residual attack graph":
+        visible_edges = [
+            edge
+            for edge in engine.relationships
+            if planner.transition_for_relationship(
+                edge,
+                temperature=temperature,
+            )
+            is not None
+            and residual_exposure.edge_probability.get(
+                (edge.source, edge.target),
+                0.0,
+            )
+            > 1e-9
+        ]
+        visible_nodes = {
+            node_id
+            for node_id, probability in belief.compromise_probability.items()
+            if probability >= 0.05 and node_id not in quarantined
+        }
+        for edge in visible_edges:
+            visible_nodes.update((edge.source, edge.target))
+        return visible_nodes, visible_edges
+
+    visible_edges = [
+        edge
+        for edge in engine.relationships
+        if (edge.source in contained and edge.target in contained)
+        or edge.source in quarantined
+        or edge.target in quarantined
+        or is_explicit_cut(edge)
+    ]
+    visible_nodes = set(contained)
+    for edge in visible_edges:
+        visible_nodes.update((edge.source, edge.target))
+    return visible_nodes, visible_edges
 
 
 def render_network(
@@ -414,16 +832,52 @@ def render_network(
     belief: IncidentBelief,
     plan: ContainmentPlan,
     temperature: float,
+    baseline_exposure: AttackExposure,
+    residual_exposure: AttackExposure,
+    view_mode: str = "Model decision",
+    show_containment_boundary: bool = True,
+    show_available_mesh: bool = True,
+    show_full_annotations: bool = False,
 ) -> None:
     importance = engine.importance_scores()
     risk = engine.risk_scores()
     levels = directed_levels(engine)
+    contained = contained_assets(plan, baseline_exposure, residual_exposure)
+    visible_nodes, visible_edges = network_display_scope(
+        engine,
+        planner,
+        belief,
+        plan,
+        temperature,
+        view_mode,
+        residual_exposure,
+        contained,
+    )
+    if not visible_nodes:
+        st.info(
+            "This response plan does not contain a proposed edge cut or node quarantine. "
+            "Choose Model decision or Still operational to inspect the network."
+        )
+        return
     pair_counts = Counter(
-        (edge.source, edge.target) for edge in engine.relationships
+        (edge.source, edge.target) for edge in visible_edges
     )
     pair_seen: defaultdict[tuple[str, str], int] = defaultdict(int)
+    node_action_number = {
+        action.node: index
+        for index, action in enumerate(plan.actions, start=1)
+        if action.kind == "node" and action.node is not None
+    }
+    edge_action_number = {
+        (action.source, action.target): index
+        for index, action in enumerate(plan.actions, start=1)
+        if action.kind == "edge"
+        and action.source is not None
+        and action.target is not None
+    }
+    graph_height = min(960, max(740, 620 + len(visible_nodes) * 8))
     network = Network(
-        height="700px",
+        height=f"{graph_height - 20}px",
         width="100%",
         bgcolor="#ffffff",
         font_color="#172033",
@@ -432,9 +886,15 @@ def render_network(
     )
 
     for node in engine.assets.values():
+        if node.id not in visible_nodes:
+            continue
         compromise = belief.compromise_probability[node.id]
         location = belief.location_probability[node.id]
         entry = belief.entry_probability[node.id]
+        baseline_reach = baseline_exposure.node_probability.get(node.id, 0.0)
+        residual_reach = residual_exposure.node_probability.get(node.id, 0.0)
+        reachability_removed = max(0.0, baseline_reach - residual_reach)
+        is_protected = residual_reach <= 1e-9 and reachability_removed >= 0.05
         color = probability_color(
             compromise,
             KIND_COLORS.get(node.kind, "#94a3b8"),
@@ -448,6 +908,8 @@ def render_network(
             if node.id == detected
             else "#5b21b6"
             if node.id in plan.quarantined_nodes
+            else "#0f766e"
+            if is_protected
             else "#b45309"
             if node.crown_jewel
             else KIND_BORDERS.get(node.kind, "#64748b")
@@ -456,7 +918,15 @@ def render_network(
         if node.id == detected:
             status_lines.append("ALERT")
         if node.id in plan.quarantined_nodes:
-            status_lines.append("QUARANTINED")
+            status_lines.append(
+                f"D{node_action_number[node.id]} · QUARANTINE"
+            )
+        elif is_protected:
+            status_lines.append("PROTECTED")
+        elif reachability_removed >= 0.05:
+            status_lines.append(f"REACH REDUCED {reachability_removed:.0%}")
+        elif show_full_annotations and residual_reach >= 0.05:
+            status_lines.append(f"RESIDUAL {residual_reach:.0%}")
         if node.crown_jewel:
             status_lines.append("CROWN JEWEL")
         display_label = wrap_node_label(node.name)
@@ -480,6 +950,9 @@ def render_network(
             f"<br>Entry likelihood: {entry:.1%}"
             f"<br>Current-location likelihood: {location:.1%}"
             f"<br>Compromise likelihood: {compromise:.1%}"
+            f"<br>Reachable before decision: {baseline_reach:.1%}"
+            f"<br>Residual reachability: {residual_reach:.1%}"
+            f"<br>Reachability removed: {reachability_removed:.1%}"
         )
         node_shape = NODE_SHAPES.get(node.kind, "box")
         network.add_node(
@@ -512,7 +985,7 @@ def render_network(
             },
         )
 
-    for edge in engine.relationships:
+    for edge in visible_edges:
         pair = (edge.source, edge.target)
         parallel_index = pair_seen[pair]
         pair_seen[pair] += 1
@@ -521,21 +994,49 @@ def render_network(
             temperature=temperature,
         )
         is_cut = pair in plan.cut_edges and transition is not None
+        is_quarantine_boundary = (
+            edge.source in plan.quarantined_nodes
+            or edge.target in plan.quarantined_nodes
+        )
         if transition:
+            residual_route_probability = residual_exposure.edge_probability.get(
+                pair,
+                0.0,
+            )
             detail = (
                 f"Attacker choice: {transition.choice_probability:.1%}<br>"
                 f"Traversal success: {transition.success_probability:.1%}<br>"
-                f"Effective move: {transition.transition_probability:.1%}"
+                f"Effective move: {transition.transition_probability:.1%}<br>"
+                f"Residual route likelihood: {residual_route_probability:.1%}"
             )
-            width = 1 + transition.transition_probability * 6
-            color = "#dc2626" if is_cut else "#c65d18"
+            if is_cut:
+                width = 3.2
+                color = "#dc2626"
+            elif is_quarantine_boundary:
+                width = 2.2
+                color = "#7c3aed"
+            elif residual_route_probability > 1e-9:
+                width = 1.2 + residual_route_probability * 4.5
+                color = "#d97706"
+            else:
+                width = 0.8
+                color = "#cbd5e1"
         else:
+            residual_route_probability = 0.0
             detail = "operational dependency"
-            width = 1
-            color = "#dc2626" if is_cut else "#94a3b8"
-        edge_text = relationship_label(edge.relationship)
+            width = 1.8 if is_quarantine_boundary else 0.7
+            color = "#7c3aed" if is_quarantine_boundary else "#d8e0ea"
         if is_cut:
-            edge_text = f"BLOCK · {edge_text}"
+            detail += "<br>Status: proposed directed block"
+        elif is_quarantine_boundary:
+            detail += "<br>Status: removed by asset quarantine"
+        edge_text = relationship_label(edge.relationship) if show_full_annotations else ""
+        if is_cut:
+            edge_text = f"D{edge_action_number[pair]} · BLOCK"
+            if show_full_annotations:
+                edge_text += f" · {relationship_label(edge.relationship)}"
+        elif is_quarantine_boundary and show_full_annotations:
+            edge_text = f"ISOLATE · {edge_text}"
         if pair_counts[pair] > 1:
             smooth = {
                 "enabled": True,
@@ -559,13 +1060,32 @@ def render_network(
             label=edge_text,
             color=color,
             width=width,
-            dashes=is_cut or transition is None,
-            arrows={"to": {"enabled": True, "scaleFactor": 0.72}},
+            dashes=is_cut or is_quarantine_boundary or transition is None,
+            arrows={
+                "to": {
+                    "enabled": True,
+                    "scaleFactor": (
+                        0.72
+                        if is_cut
+                        or is_quarantine_boundary
+                        or residual_route_probability > 1e-9
+                        else 0.48
+                    ),
+                }
+            },
             smooth=smooth,
             font={
-                "size": 9,
+                "size": 8,
                 "face": "Arial, system-ui, sans-serif",
-                "color": "#475569" if not is_cut else "#991b1b",
+                "color": (
+                    "#991b1b"
+                    if is_cut
+                    else "#5b21b6"
+                    if is_quarantine_boundary
+                    else "#92400e"
+                    if residual_route_probability > 1e-9
+                    else "#475569"
+                ),
                 "background": "#ffffff",
                 "strokeWidth": 3,
                 "strokeColor": "#ffffff",
@@ -582,22 +1102,24 @@ def render_network(
                         "enabled": True,
                         "direction": "LR",
                         "sortMethod": "directed",
-                        "levelSeparation": 220,
-                        "nodeSpacing": 155,
-                        "treeSpacing": 210,
+                        "levelSeparation": 245,
+                        "nodeSpacing": 175,
+                        "treeSpacing": 230,
                         "blockShifting": True,
                         "edgeMinimization": True,
                         "parentCentralization": True,
+                        "shakeTowards": "roots",
                     }
                 },
                 "interaction": {
                     "hover": True,
                     "tooltipDelay": 100,
-                    "navigationButtons": False,
+                    "navigationButtons": True,
                     "keyboard": True,
                     "dragNodes": True,
                     "dragView": True,
                     "zoomView": True,
+                    "hideEdgesOnDrag": True,
                 },
                 "nodes": {
                     "chosen": True,
@@ -608,7 +1130,53 @@ def render_network(
             }
         )
     )
-    render_html(network.generate_html(), height=720, scrolling=False)
+    network_html = network.generate_html()
+    if show_available_mesh:
+        operational_nodes, operational_relationships = network_display_scope(
+            engine,
+            planner,
+            belief,
+            plan,
+            temperature,
+            "Still operational",
+            residual_exposure,
+            contained,
+        )
+        managed_operational_nodes = {
+            node_id
+            for node_id in operational_nodes
+            if engine.assets[node_id].kind != "external"
+        }
+        mesh_nodes = managed_operational_nodes.intersection(visible_nodes)
+        mesh_relationships = [
+            edge
+            for edge in operational_relationships
+            if edge.source in mesh_nodes and edge.target in mesh_nodes
+        ]
+        mesh_components = visible_segment_components(
+            engine,
+            mesh_nodes,
+            visible_nodes,
+            mesh_relationships,
+        )
+        mesh_edges = segment_backbone_edges(
+            mesh_components,
+            mesh_relationships,
+            levels,
+        )
+        network_html = availability_mesh_overlay(
+            network_html,
+            mesh_components,
+            mesh_edges,
+        )
+    if show_containment_boundary:
+        components = visible_segment_components(
+            engine,
+            contained,
+            visible_nodes,
+        )
+        network_html = containment_boundary_overlay(network_html, components)
+    st.iframe(network_html, height=graph_height)
 
 
 def triage_runtime(
@@ -666,6 +1234,18 @@ st.sidebar.markdown("#### Scenario")
 dataset = choose_dataset()
 engine = dataset.graph
 planner = ContainmentPlanner(engine)
+default_horizon = max(
+    1,
+    min(6, int(engine.metadata.get("default_horizon", 4))),
+)
+planner_max_scenarios = max(
+    1,
+    int(engine.metadata.get("planner_max_scenarios", 256)),
+)
+planner_max_candidates = max(
+    1,
+    int(engine.metadata.get("planner_max_candidates", 12)),
+)
 
 candidate_ids = [
     node.id for node in engine.assets.values() if node.kind != "external"
@@ -749,7 +1329,7 @@ with st.sidebar.expander("Advanced model settings"):
         "Planning horizon",
         min_value=1,
         max_value=6,
-        value=4,
+        value=default_horizon,
         help="Number of future attack attempts evaluated for every response plan.",
     )
     st.caption(f"Operational-impact weight λ = {operational_weight:.2f}")
@@ -760,16 +1340,42 @@ st.sidebar.markdown(
     unsafe_allow_html=True,
 )
 
-with st.spinner("Inferring intrusion histories and evaluating containment plans…"):
-    belief, plan = planner.analyze(
-        detected,
-        max_history=max_history,
-        max_detection_delay=max_delay,
-        temperature=temperature,
-        horizon=horizon,
-        operational_weight=operational_weight,
-        max_actions=max_actions,
-    )
+graph_fingerprint = hashlib.sha256(
+    json.dumps(
+        engine.to_dict(),
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+).hexdigest()
+analysis_key = (
+    graph_fingerprint,
+    detected,
+    max_history,
+    max_delay,
+    planner_max_scenarios,
+    temperature,
+    horizon,
+    operational_weight,
+    max_actions,
+    planner_max_candidates,
+)
+cached_analysis = st.session_state.get("containment_analysis")
+if cached_analysis and cached_analysis[0] == analysis_key:
+    belief, plan = cached_analysis[1]
+else:
+    with st.spinner("Inferring intrusion histories and evaluating containment plans…"):
+        belief, plan = planner.analyze(
+            detected,
+            max_history=max_history,
+            max_detection_delay=max_delay,
+            max_scenarios=planner_max_scenarios,
+            temperature=temperature,
+            horizon=horizon,
+            operational_weight=operational_weight,
+            max_actions=max_actions,
+            max_candidates=planner_max_candidates,
+        )
+    st.session_state["containment_analysis"] = (analysis_key, (belief, plan))
 
 importance = engine.importance_scores()
 likely_entry, likely_entry_probability = max(
@@ -782,6 +1388,12 @@ likely_current, likely_current_probability = max(
     key=lambda item: item[1],
 )
 likely_current_name = engine.assets[likely_current].name
+showcase_pill = (
+    '<span class="cg-pill cg-pill-featured">Main example</span>'
+    if engine.metadata.get("showcase")
+    else ""
+)
+crown_jewel_count = sum(node.crown_jewel for node in engine.assets.values())
 
 st.markdown(
     f"""
@@ -792,10 +1404,12 @@ st.markdown(
         <p>{escape(dataset.description or 'Model probable attacker movement and choose an impact-aware response.')}</p>
       </div>
       <div class="cg-pills">
+        {showcase_pill}
         <span class="cg-pill">{escape(dataset.label)}</span>
         <span class="cg-pill">{escape(dataset.source)}</span>
         <span class="cg-pill">{len(engine.assets)} assets</span>
         <span class="cg-pill">{len(engine.relationships)} directed links</span>
+        <span class="cg-pill">{crown_jewel_count} crown jewels</span>
       </div>
     </div>
     """,
@@ -884,6 +1498,147 @@ with graph_tab:
         "Read from left to right along the arrows. Asset names and relationship types are shown "
         "on the graph; hover for probabilities, protocol, risk, and ownership details."
     )
+    baseline_exposure = attack_exposure(engine, belief)
+    residual_exposure = attack_exposure(
+        engine,
+        belief,
+        quarantined_nodes=plan.quarantined_nodes,
+        cut_edges=plan.cut_edges,
+    )
+    baseline_expected_reach = baseline_exposure.expected_newly_reachable_assets
+    residual_expected_reach = residual_exposure.expected_newly_reachable_assets
+    expected_reach_removed = max(
+        0.0,
+        baseline_expected_reach - residual_expected_reach,
+    )
+
+    with st.container(border=True):
+        decision_body, residual_metric, coverage_metric, impact_metric = st.columns(
+            [3.2, 1, 1, 1]
+        )
+        decision_body.markdown("#### Model decision on the topology")
+        if plan.actions:
+            decision_lines = []
+            for index, action in enumerate(plan.actions, start=1):
+                if action.kind == "edge" and action.source and action.target:
+                    decision_lines.append(
+                        f"**D{index} · Block** {engine.assets[action.source].name} → "
+                        f"{engine.assets[action.target].name}"
+                    )
+                elif action.node:
+                    decision_lines.append(
+                        f"**D{index} · Quarantine** {engine.assets[action.node].name}"
+                    )
+            decision_body.markdown("  \n".join(decision_lines))
+        else:
+            decision_body.markdown(
+                "**No immediate segmentation action.** Monitoring has the lowest modeled loss."
+            )
+        decision_body.caption(
+            "D-number labels on the graph map directly to the selected response operations."
+        )
+        residual_metric.metric(
+            "Expected newly reachable assets",
+            f"{residual_expected_reach:.2f}",
+            f"−{expected_reach_removed:.2f} after decision",
+            delta_color="inverse",
+        )
+        coverage_metric.metric(
+            "Strict-state coverage",
+            f"{plan.containment_coverage:.1%}",
+        )
+        impact_metric.metric(
+            "Operational impact",
+            f"{plan.operational_impact:.1f}",
+        )
+
+    network_view = st.radio(
+        "Network view",
+        NETWORK_VIEW_OPTIONS,
+        horizontal=True,
+        key="network_view",
+        help=(
+            "Filter the visualization using the selected response plan. "
+            "This does not change or recalculate the recommendation."
+        ),
+    )
+    boundary_control, mesh_control, annotation_control = st.columns(3)
+    with boundary_control:
+        show_containment_boundary = st.toggle(
+            "Show contained segment boundary",
+            value=True,
+            key="show_containment_boundary",
+            help=(
+                "Enclose quarantined assets and connected assets whose modeled "
+                "attacker reachability falls to zero after the decision."
+            ),
+        )
+    with mesh_control:
+        show_available_mesh = st.toggle(
+            "Show available service mesh",
+            value=True,
+            key="show_available_mesh",
+            help=(
+                "Enclose managed, non-quarantined assets and connect them only through "
+                "relationships that remain available after containment."
+            ),
+        )
+    with annotation_control:
+        show_full_annotations = st.toggle(
+            "Show full graph annotations",
+            value=False,
+            key="show_full_graph_annotations",
+            help=(
+                "Show every relationship label and residual node percentage. "
+                "Leave off for the compact decision-focused view."
+            ),
+        )
+    view_descriptions = {
+        "Model decision": (
+            "The full topology with D-numbered actions, amber residual routes, and protected assets."
+        ),
+        "Contained / blocked": (
+            "The complete contained segment, its isolation boundary, and explicitly blocked directed routes."
+        ),
+        "Still operational": (
+            "Only assets and relationships that remain available after the proposed response."
+        ),
+        "Residual attack graph": (
+            "Only directed attack routes that remain reachable from a modeled attacker foothold."
+        ),
+    }
+    contained = contained_assets(plan, baseline_exposure, residual_exposure)
+    visible_nodes, visible_edges = network_display_scope(
+        engine,
+        planner,
+        belief,
+        plan,
+        temperature,
+        network_view,
+        residual_exposure,
+        contained,
+    )
+    available_nodes = {
+        node_id
+        for node_id, node in engine.assets.items()
+        if node.kind != "external" and node_id not in plan.quarantined_nodes
+    }
+    view_summary = st.columns(5)
+    view_summary[0].metric("Assets shown", len(visible_nodes))
+    view_summary[1].metric("Relationships shown", len(visible_edges))
+    view_summary[2].metric(
+        "Contained assets",
+        len(contained.intersection(visible_nodes)),
+    )
+    view_summary[3].metric(
+        "Available assets",
+        len(available_nodes.intersection(visible_nodes)),
+    )
+    view_summary[4].metric("Blocked routes", len(plan.cut_edges))
+    st.caption(
+        f"{view_descriptions[network_view]} Display filter only; the response plan is unchanged. "
+        "Hover for relationship and probability detail; drag to pan and use the graph controls to zoom or fit."
+    )
     st.markdown(
         """
         <div class="cg-legend">
@@ -899,13 +1654,30 @@ with graph_tab:
           <span><i class="cg-dot" style="background:#f59e0b"></i>Elevated probability</span>
           <span><i class="cg-dot" style="background:#ffffff;border:2px solid #b45309"></i>Crown jewel</span>
           <span><i class="cg-dot" style="background:#7c3aed;border-radius:2px"></i>Quarantined</span>
+          <span><i style="display:inline-block;width:1.35rem;height:.7rem;border:2px dashed #0f766e;border-radius:5px"></i>Contained segment boundary</span>
+          <span><i style="display:inline-block;width:1.35rem;height:.7rem;border:1.5px dotted #0369a1;border-radius:5px;background:rgba(3,105,161,.05)"></i>Available service mesh</span>
+          <span style="color:#d97706">━━▶ Residual attacker route</span>
+          <span style="color:#0f766e">PROTECTED · Reachability removed</span>
           <span style="color:#dc2626">━━▶ Blocked relationship</span>
           <span style="color:#94a3b8">┄┄▶ Operational dependency</span>
         </div>
         """,
         unsafe_allow_html=True,
     )
-    render_network(engine, planner, detected, belief, plan, temperature)
+    render_network(
+        engine,
+        planner,
+        detected,
+        belief,
+        plan,
+        temperature,
+        baseline_exposure,
+        residual_exposure,
+        network_view,
+        show_containment_boundary,
+        show_available_mesh,
+        show_full_annotations,
+    )
 
 with plan_tab:
     st.markdown("### Recommended response plan")
@@ -1061,13 +1833,23 @@ with inventory_tab:
 
 with dataset_tab:
     st.markdown("### Active scenario")
-    scenario_summary = st.columns(3)
+    scenario_summary = st.columns(4)
     scenario_summary[0].metric("Scenario ID", dataset.dataset_id)
     scenario_summary[1].metric("Assets", len(engine.assets))
     scenario_summary[2].metric("Directed links", len(engine.relationships))
+    scenario_summary[3].metric("Crown jewels", crown_jewel_count)
     st.markdown(f"**{dataset.label}** · {dataset.source}")
     if dataset.description:
         st.caption(dataset.description)
+    showcase_highlights = engine.metadata.get("showcase_highlights")
+    if engine.metadata.get("showcase") and isinstance(showcase_highlights, list):
+        st.markdown("#### Why this is the main example")
+        st.markdown(
+            "\n".join(
+                f"- {escape(str(highlight))}"
+                for highlight in showcase_highlights
+            )
+        )
 
     st.markdown("#### Directed relationship data")
     st.dataframe(
@@ -1526,6 +2308,35 @@ $$
 $$
 
 Coverage equals 1 only when strict containment holds across every enumerated posterior state. A lower value can be selected when stricter segmentation costs too much operationally under $\lambda$.
+
+The graph's residual overlay reports the posterior probability that an uncompromised asset remains reachable after the selected decision:
+
+$$
+r_v(d)=\sum_X b(X)\,
+\mathbf 1\!\left[
+v\in\mathrm{Reach}_{G_d}(C_X\cup\{x_X\})\setminus C_X
+\right].
+$$
+
+Amber routes participate in at least one residual path, while **PROTECTED** means the asset had baseline reachability that the selected action reduced to zero. The displayed expected newly reachable asset count is $\sum_v r_v(d)$.
+
+The optional containment boundary encloses each connected component of the fully contained set:
+
+$$
+\mathcal Z(d)=Q_d\cup\left\{v\in V:\ r_v(\varnothing)\ge 0.05\ \land\ r_v(d)=0\right\}.
+$$
+
+This keeps quarantined assets inside the boundary and adds assets that were materially reachable before the decision but become unreachable afterward. Partially reduced residual routes stay outside it.
+
+Service availability is shown separately from attacker reachability. The optional blue mesh contains assets that are not quarantined and connects them through relationships that remain after the selected directed cuts:
+
+$$
+V_{avail}(d)=\{v\in V:\ \operatorname{kind}(v)\ne\mathrm{external}\}\setminus Q_d,
+\qquad
+E_{avail}(d)=\{(u,v)\in E:\ u,v\in V_{avail}(d),\ (u,v)\notin K_d\}.
+$$
+
+Each connected component of the undirected projection of $(V_{avail},E_{avail})$ is drawn as its own available mesh, while the underlying arrows remain directed. A protected asset may therefore appear in the available mesh: it is functioning operationally even though the attacker can no longer reach it.
             """
         )
 
