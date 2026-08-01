@@ -77,9 +77,35 @@ class IncidentBelief:
     location_probability: Mapping[str, float]
     compromise_probability: Mapping[str, float]
 
+    def normalized_posterior(self) -> dict[HiddenIntrusionState, float]:
+        """Return a validated probability distribution over hidden states.
+
+        :meth:`infer_incident` already returns normalized weights.  This
+        defensive normalization matters for callers that construct an
+        ``IncidentBelief`` from persisted evidence or another inference
+        system: scaling every weight must not change expected loss, and
+        coverage must never exceed one.
+        """
+        checked: dict[HiddenIntrusionState, float] = {}
+        for state, probability in self.posterior.items():
+            if (
+                isinstance(probability, bool)
+                or not isinstance(probability, (int, float))
+                or not math.isfinite(float(probability))
+                or probability < 0
+            ):
+                raise ValueError(
+                    "posterior probabilities must be non-negative finite numbers"
+                )
+            checked[state] = float(probability)
+        total = math.fsum(checked.values())
+        if total <= 0:
+            raise ValueError("posterior must have positive total probability")
+        return {state: probability / total for state, probability in checked.items()}
+
     def scenario_rows(self, limit: int = 20) -> list[dict[str, Any]]:
         ordered = sorted(
-            self.posterior.items(),
+            self.normalized_posterior().items(),
             key=lambda item: (-item[1], item[0].entry_time, str(item[0].entry_node)),
         )
         return [
@@ -331,7 +357,11 @@ class ContainmentPlanner:
 
         Candidate histories contain a bounded path into the detected node and
         optionally a short suffix after it, representing delayed telemetry.
-        This deliberately allows ``entry != detected != current``.
+        This deliberately allows ``entry != detected != current``.  The
+        state-independent ``detection_rate`` is a common likelihood factor and
+        therefore cancels when the posterior is normalized; ``delay_decay``
+        changes relative scenario weights. Use the lower-level inference
+        primitive for state- or sensor-specific detection likelihoods.
         """
         if detected_node not in self.engine.assets:
             raise KeyError(f"Unknown detected node: {detected_node}")
@@ -487,7 +517,7 @@ class ContainmentPlanner:
             return result
 
         expected = 0.0
-        for state, probability in belief.posterior.items():
+        for state, probability in belief.normalized_posterior().items():
             compromised = frozenset(str(node) for node in state.compromised_nodes)
             sunk_value = math.fsum(importance[node] for node in compromised)
             expected += probability * (
@@ -808,7 +838,7 @@ class ContainmentPlanner:
         graph.remove_nodes_from(node for node in quarantined_nodes if node in graph)
         graph.remove_edges_from(edge for edge in cut_edges if graph.has_edge(*edge))
         coverage = 0.0
-        for state, probability in belief.posterior.items():
+        for state, probability in belief.normalized_posterior().items():
             compromised = {str(node) for node in state.compromised_nodes}
             active_footholds = compromised.union({str(state.current_node)})
             reachable: set[str] = set()

@@ -36,3 +36,6 @@ graph-agent = "graph_agent.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["graph_agent*", "src*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

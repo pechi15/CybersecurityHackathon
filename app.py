@@ -478,7 +478,7 @@ def attack_exposure(
         for source, target in residual_graph.edges()
     }
 
-    for state, state_probability in belief.posterior.items():
+    for state, state_probability in belief.normalized_posterior().items():
         compromised = {
             str(node_id) for node_id in state.compromised_nodes
         }
@@ -2252,7 +2252,7 @@ w_e=0.05+0.45\frac{\mathrm{exposure}_e}{5}
 +0.25\,\mathbf 1[e\text{ is external}],
 $$
 
-with path-age decay $0.82^L$. For telemetry delayed by $\Delta$ hops, the default observation term is $0.9\times0.6^\Delta$. These values are configurable model assumptions, not calibrated incident probabilities.
+with path-age decay $0.82^L$. For telemetry delayed by $\Delta$ hops, the default observation term is $0.9\times0.6^\Delta$. Because $0.9$ is state-independent in this convenience model, it cancels during posterior normalization; the delay term changes relative scenario weights. A deployment-specific sensor model must provide state-dependent likelihoods for sensor reliability to change the posterior. These values are model assumptions, not calibrated incident probabilities.
             """
         )
 

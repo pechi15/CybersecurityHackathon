@@ -97,15 +97,20 @@ The code deliberately avoids calling every edge number “the probability.” Fo
 
 ### 1. Attacker choice probability
 
-The attacker selects among currently available actions using an entropy-regularized softmax:
+The shared softmax primitive converts expected action values into an entropy-regularized mixed policy:
 
 ```text
-                       exp(Q_A(b, h, u→v) / τ)
-P(choose u→v | h) = ─────────────────────────────
-                     Σ exp(Q_A(b, h, u→w) / τ)
+                       exp(Q_A(b, h, a) / τ)
+P(choose a | h) = ─────────────────────────
+                   Σ exp(Q_A(b, h, a′) / τ)
 ```
 
-`Q_A` is an attacker-visible expected value based on its belief `b` and history `h`. It is not automatically the true target importance. In the current opaque-destination model, indistinguishable unvisited targets receive the same expected value and therefore equal initial choice probability.
+`Q_A` must be based on attacker-visible information, not hidden true target importance. The repository uses the softmax in two explicitly different contexts:
+
+- `graph_agent/core.py` and `full_information_transitions()` provide the original defender-side graph transform. They softmax true target importance independently over each source node's outgoing directed edges, so each source's choice probabilities sum to one.
+- The containment rollout treats every previously compromised node as a persistent foothold and chooses one attempted edge per timestep across the complete feasible foothold action set. In the current opaque-destination surrogate, every unvisited asset receives the mean normalized importance of all unvisited assets, while revisiting an already compromised target receives zero immediate value. Indistinguishable unseen destinations therefore receive equal choice probability.
+
+The global mean is a deliberately simple model prior, not knowledge that the attacker has discovered the complete topology.
 
 The softmax follows from maximizing expected action value plus an entropy term:
 
@@ -128,11 +133,13 @@ It is an independent topology estimate and does not need to sum to one across ou
 
 ### 3. Effective transition probability
 
+Choice and exploit success remain separate. Their product is the probability of moving over a particular edge during one attempt:
+
 ```text
-P(move u→v) = P(choose u→v) × P(success | attempt)
+P(move u→v | h) = P(choose u→v | h) × P(success | u→v attempted)
 ```
 
-The remaining probability mass represents a failed attempt. Proposed cuts are removed before softmax, so the attacker adapts and re-normalizes its available choices.
+In the original per-source transform, effective outgoing movement probabilities can sum to less than one. In the containment rollout, choice probability sums to one across the feasible persistent-foothold actions. In both cases, failed-attempt mass leaves the compromised footprint unchanged and consumes one modeled timestep. Proposed cuts are removed before softmax, so the attacker adapts and re-normalizes its available choices.
 
 ## Asset importance and system impact
 
@@ -188,11 +195,13 @@ P(node is already compromised)
 
 The complete Bayes derivation, recursive belief update, entropy-softmax proof, and Stackelberg derivation are documented beside executable reference functions in [graph_agent/containment_game.py](graph_agent/containment_game.py).
 
+The convenience model's global detection-rate factor is identical for every candidate history and therefore cancels during posterior normalization. Telemetry-delay decay does change relative history weights. Production sensor reliability must be represented with state- or sensor-specific detection likelihoods through the lower-level inference primitive.
+
 ## Containment objective
 
 For a candidate static containment action `d`, the planner estimates future first-compromise loss over a finite horizon. A node earns attacker value only on its first compromise, so cycles cannot manufacture repeated reward.
 
-Per-step system impact is modeled as:
+For the dashboard's static decision window, system impact is modeled as:
 
 ```text
 C_sys(d) = Σ node quarantine costs + Σ directed edge-cut costs
@@ -217,9 +226,9 @@ d* = argmin J_D(d)
       d
 ```
 
-This is a finite-horizon quantal-response Stackelberg approximation. It is exact among the candidate operations and action count shown in the UI; it is not a claim of a global infinite-horizon equilibrium.
+This is a finite-horizon quantal-response Stackelberg approximation. It is exact only among the generated candidate operations and combinations within the action budget. The current candidate generator includes up to three sufficiently likely compromised-node quarantines and then ranks blockable attack edges reachable within the planning horizon, capped by the scenario's candidate limit. It is not a claim of a global infinite-horizon equilibrium or a classical minimum cut.
 
-The plan also reports strict-containment coverage across posterior scenarios. Strict containment means the modeled current attacker cannot reach any node outside its already-compromised footprint after the action. A risk-balanced plan can intentionally have lower coverage when the operational cost of stricter containment is too high.
+The plan also reports strict-containment coverage across posterior scenarios. Strict containment means no persistent foothold in a modeled hidden state can structurally reach a node outside that state's already-compromised footprint after the action. This coverage check is not probability- or horizon-weighted; it is a stronger structural reachability test on the filtered attack graph. A risk-balanced plan can intentionally have lower coverage when the operational cost of stricter containment is too high.
 
 ## Python API
 
@@ -255,6 +264,19 @@ The original JSON-to-softmax CLI remains available as the shared full-informatio
 ```bash
 python -m graph_agent graph.json -o probability-graph.json
 ```
+
+The CLI input is intentionally smaller than the infrastructure scenario schema. It accepts numeric node importance values and directed endpoint pairs:
+
+```json
+{
+  "directed": true,
+  "temperature": 1.0,
+  "nodes": {"A": 2, "B": 5, "C": 3},
+  "edges": [["A", "B"], ["A", "C"], ["C", "A"]]
+}
+```
+
+It writes `source`, `target`, and per-source softmax `probability` records. The richer files under `data/` cannot be passed directly to this CLI because they store scoring factors and relationship objects rather than precomputed importance values and endpoint pairs.
 
 ## Topology data
 
@@ -308,7 +330,7 @@ Directed relationships contain attack and operational properties:
 }
 ```
 
-Only relationships in the attack-capable allowlist participate in traversal. Operational dependencies can remain in the visual graph with a success probability of zero.
+Only `administers`, `authenticates_to`, `can_connect_to`, `controls`, `replicates_to`, `supplies_code_to`, `triggers`, and `trusts` participate in traversal, and the default attack-graph view excludes edges below `0.05` exploit-success probability. Operational dependencies can remain in the visual graph without becoming attacker actions.
 
 ## Project structure
 

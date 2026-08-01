@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from graph_agent.containment_game import HiddenIntrusionState
@@ -94,6 +96,56 @@ def test_persistent_foothold_contributes_future_risk_after_attacker_moves() -> N
         frozenset(),
         frozenset({("A", "B")}),
     ) == pytest.approx(1.0)
+    assert planner.expected_attacker_value(
+        belief,
+        cut_edges=frozenset({("A", "B")}),
+        horizon=4,
+    ) == pytest.approx(sunk_loss)
+
+
+def test_external_belief_weights_are_validated_and_normalized() -> None:
+    graph, belief = _persistent_foothold_fixture()
+    planner = ContainmentPlanner(graph)
+    state = next(iter(belief.posterior))
+    scaled = replace(belief, posterior={state: 7.5})
+
+    assert scaled.normalized_posterior() == {state: 1.0}
+    assert scaled.scenario_rows()[0]["probability"] == 1.0
+    assert planner.expected_attacker_value(scaled, horizon=2) == pytest.approx(
+        planner.expected_attacker_value(belief, horizon=2)
+    )
+    assert planner._containment_coverage(
+        scaled,
+        frozenset(),
+        frozenset({("A", "B")}),
+    ) == pytest.approx(1.0)
+
+    for invalid in ({state: 0.0}, {state: -0.1}, {state: float("nan")}):
+        with pytest.raises(ValueError, match="posterior"):
+            replace(belief, posterior=invalid).normalized_posterior()
+
+
+def test_opaque_destinations_do_not_leak_true_target_importance() -> None:
+    graph = ContainmentGraph.from_dict(
+        {
+            "nodes": [
+                _node("A"),
+                _node("low", importance=1),
+                _node("high", importance=5, crown_jewel=True),
+            ],
+            "edges": [_edge("A", "low"), _edge("A", "high")],
+        }
+    )
+    planner = ContainmentPlanner(graph)
+
+    hidden_policy = planner.attacker_choices("A", frozenset({"A"}))
+    full_information = planner.full_information_transitions()
+
+    assert hidden_policy == {"high": pytest.approx(0.5), "low": pytest.approx(0.5)}
+    assert (
+        full_information[("A", "high")].choice_probability
+        > full_information[("A", "low")].choice_probability
+    )
 
 
 def test_persistent_foothold_edges_are_containment_candidates() -> None:
