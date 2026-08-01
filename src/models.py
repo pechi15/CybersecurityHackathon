@@ -3,7 +3,39 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
+
+
+class EntityType(str, Enum):
+    """Explicit subjects used for control inference and attribution-safe reporting."""
+
+    PERSON = "person"
+    ACCOUNT = "account"
+    CREDENTIAL = "credential"
+    TOKEN = "token"
+    SESSION = "session"
+    DEVICE = "device"
+    PROCESS = "process"
+    WORKLOAD = "workload"
+    RESOURCE = "resource"
+    PACKAGE = "package"
+    EXTERNAL = "external"
+
+
+LEGACY_ENTITY_TYPES = {
+    "identity": EntityType.ACCOUNT.value,
+    "identity_service": EntityType.RESOURCE.value,
+    "compute": EntityType.WORKLOAD.value,
+    "orchestrator": EntityType.WORKLOAD.value,
+    "service": EntityType.WORKLOAD.value,
+    "database": EntityType.RESOURCE.value,
+    "storage": EntityType.RESOURCE.value,
+    "network": EntityType.RESOURCE.value,
+    "saas": EntityType.RESOURCE.value,
+    "security_control": EntityType.RESOURCE.value,
+    "software_package": EntityType.PACKAGE.value,
+}
 
 
 @dataclass(frozen=True)
@@ -24,7 +56,16 @@ class AssetNode:
     crown_jewel: bool = False
     status: str = "healthy"
     provider: str = "on-prem"
+    entity_type: str | None = None
+    # Pre-incident targeting/exposure estimate.  This is deliberately not
+    # evidence that the entity is currently controlled.
+    attack_likelihood: float | None = None
+    attack_likelihood_status: str = "unvalidated"
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def resolved_entity_type(self) -> str:
+        return self.entity_type or LEGACY_ENTITY_TYPES.get(self.kind, self.kind)
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "AssetNode":
@@ -61,6 +102,17 @@ class AssetNode:
             raise ValueError(f"{node.id}.compromise_confidence must be between 0 and 1")
         if node.quarantine_cost is not None and not 0 <= node.quarantine_cost <= 5:
             raise ValueError(f"{node.id}.quarantine_cost must be between 0 and 5")
+        if node.attack_likelihood is not None and not 0 <= node.attack_likelihood <= 1:
+            raise ValueError(f"{node.id}.attack_likelihood must be between 0 and 1")
+        valid_statuses = {"empirical", "synthetic", "synthetic-calibrated", "unvalidated"}
+        if node.attack_likelihood_status not in valid_statuses:
+            raise ValueError(
+                f"{node.id}.attack_likelihood_status must be one of {sorted(valid_statuses)}"
+            )
+        if node.entity_type is not None:
+            valid_types = {item.value for item in EntityType}
+            if node.entity_type not in valid_types:
+                raise ValueError(f"{node.id}.entity_type must be one of {sorted(valid_types)}")
         return node
 
     @property
@@ -81,6 +133,10 @@ class Relationship:
     disruption_cost: float = 1.0
     protocol: str = "logical"
     description: str = ""
+    calibration_status: str = "unvalidated"
+    model_version: str = "edge-v1"
+    calibration_successes: int | None = None
+    calibration_failures: int | None = None
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "Relationship":
@@ -89,6 +145,17 @@ class Relationship:
             raise ValueError("attack_probability must be between 0 and 1")
         if edge.disruption_cost <= 0:
             raise ValueError("disruption_cost must be greater than zero")
+        if edge.calibration_status not in {
+            "empirical",
+            "synthetic",
+            "synthetic-calibrated",
+            "unvalidated",
+        }:
+            raise ValueError("unsupported relationship calibration_status")
+        for label in ("calibration_successes", "calibration_failures"):
+            count = getattr(edge, label)
+            if count is not None and count < 0:
+                raise ValueError(f"{label} must be non-negative")
         return edge
 
     @property

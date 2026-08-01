@@ -121,7 +121,7 @@ def incident(graph: ContainmentGraph) -> IncidentCase:
     return IncidentCase(
         id="inc-1",
         graph=graph,
-        compromised_node="workstation",
+        initial_alert_entities=("workstation",),
         knowledge_items=(
             KnowledgeItem(
                 "api-session",
@@ -196,7 +196,9 @@ def test_observations_are_deduplicated_sorted_and_raise_belief(agent: TriageAgen
     assessment = agent.assess("inc-1")
     assert [item.observation_id for item in assessment.timeline] == ["a-earlier", "b-later"]
     session = next(item for item in assessment.beliefs if item.item_id == "api-session")
-    assert session.learned_probability > 0.9
+    # Correlated observations contribute evidence without being treated as two
+    # independent certainty multipliers.
+    assert 0.7 < session.learned_probability < 0.9
     assert session.evidence_ids == ("a-earlier", "b-later")
 
 
@@ -227,7 +229,10 @@ def test_proposals_are_explainable_and_decoy_is_inert(agent: TriageAgent) -> Non
     proposals = agent.propose("inc-1", TriagePolicy(max_actions=20))
     assert proposals
     assert all(item.rollback and item.verification_query and item.preconditions for item in proposals)
-    assert all(item.required_approval == "analyst" for item in proposals)
+    assert all(
+        item.required_approval == "authenticated_incident_responder"
+        for item in proposals
+    )
     decoy = next(item for item in proposals if item.action_type == "deploy_internal_canary")
     assert "no crown-jewel route" in decoy.preconditions
     assert "network_access=none" in decoy.dry_run_summary
@@ -263,7 +268,12 @@ def test_execution_requires_approval_and_resolution_requires_monitoring(agent: T
     verification = agent.verify("inc-1", proposal.id)
     assert verification.success
     assert agent.store.get("inc-1").phase is IncidentPhase.MONITORING
-    assert agent.store.get("inc-1").latest_assessment.expected_loss == proposal.expected_loss_after
+    # Verification installs the observed residual graph risk, not the proposal's
+    # pre-execution forecast.
+    assert (
+        agent.store.get("inc-1").latest_assessment.expected_loss
+        <= proposal.expected_loss_after
+    )
     agent.resolve("inc-1", "analyst@example.com")
     assert agent.store.get("inc-1").phase is IncidentPhase.RESOLVED
 
