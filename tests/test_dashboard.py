@@ -53,6 +53,8 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
         "Attack paths",
         "Assets",
         "Scenario",
+        "Post-containment triage",
+        "Supabase",
         "Decision model",
     ]
     assert any(

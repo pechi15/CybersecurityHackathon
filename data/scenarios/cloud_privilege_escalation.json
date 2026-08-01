@@ -5,7 +5,25 @@
     "description": "A phished contractor identity traverses federation and an over-privileged cloud role.",
     "default_compromised": "contractor-account",
     "expected_min_paths": 2,
-    "attack_theme": "identity compromise"
+    "attack_theme": "identity compromise",
+    "triage": {
+      "knowledge_items": [
+        {"id":"contractor-session","kind":"session","subject":"contractor-account","exposed_by":["contractor-account","identity-provider"],"discoverability":0.95,"sensitivity":0.85},
+        {"id":"platform-privilege","kind":"privilege","subject":"platform-role","exposed_by":["identity-provider","platform-role","cloud-control"],"discoverability":0.85,"sensitivity":1.0},
+        {"id":"control-plane-route","kind":"route","subject":"cloud-control","exposed_by":["platform-role","cloud-control"],"discoverability":0.8,"sensitivity":0.9},
+        {"id":"data-lake-objects","kind":"data_object","subject":"data-lake","exposed_by":["cloud-control","analytics-job","data-lake"],"discoverability":0.7,"sensitivity":1.0},
+        {"id":"audit-controls","kind":"defensive_control","subject":"audit-logs","exposed_by":["cloud-control","audit-logs"],"discoverability":0.55,"sensitivity":0.9}
+      ],
+      "observations": [
+        {"id":"id-001","observed_at":"2026-08-01T11:00:00Z","source":"azure-defender","event_type":"session_use","entity_ids":["contractor-account","identity-provider"],"confidence":0.93,"severity":5,"evidence_uri":"fixture://azure/id-001","metadata":{"duration_seconds":1200}},
+        {"id":"id-002","observed_at":"2026-08-01T11:05:00Z","source":"azure-sentinel","event_type":"privilege_use","entity_ids":["platform-role","cloud-control"],"confidence":0.88,"severity":5,"evidence_uri":"fixture://sentinel/id-002","metadata":{"duration_seconds":360}},
+        {"id":"id-003","observed_at":"2026-08-01T11:09:00Z","source":"azure-sentinel","event_type":"data_access","entity_ids":["data-lake"],"confidence":0.81,"severity":4,"evidence_uri":"fixture://sentinel/id-003","metadata":{"duration_seconds":240}}
+      ],
+      "integrity_findings": [
+        {"id":"integrity-lake-1","subject":"data-lake","path":"customers/partition-2026-08-01.parquet","status":"modified","expected_sha256":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","actual_sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","evidence_uri":"fixture://evidence/data-lake-partition","clean_version_uri":"fixture://clean/data-lake-partition","evidence_copy_preserved":true}
+      ],
+      "ground_truth":{"learned_items":["contractor-session","platform-privilege","data-lake-objects"]}
+    }
   },
   "nodes": [
     {"id":"internet","name":"Public Internet","kind":"external","business_function":"External access","business_criticality":0,"data_sensitivity":0,"availability_requirement":0,"irreplaceability":0,"privilege_level":0,"exposure":5,"provider":"external"},
