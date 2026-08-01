@@ -12,6 +12,9 @@ from src.triage_store import SupabaseTriageStore
 
 ROOT = Path(__file__).parents[1]
 SCHEMA = (ROOT / "supabase" / "schema.sql").read_text(encoding="utf-8").lower()
+VERIFICATION_SQL = (
+    ROOT / "supabase" / "verify_schema.sql"
+).read_text(encoding="utf-8").lower()
 WORKSPACE_ID = "00000000-0000-0000-0000-000000000001"
 
 
@@ -81,7 +84,80 @@ def test_queue_rpc_surface_is_analysis_only_and_service_role_only() -> None:
     assert "grant execute on function public.complete_triage_job" in SCHEMA
     assert "grant execute on function public.fail_triage_job" in SCHEMA
     assert "to service_role;" in SCHEMA
+    assert (
+        "on conflict on constraint triage_job_claims_pkey do update set"
+        in SCHEMA
+    )
+    assert "on conflict (job_id) do update set" not in SCHEMA
     assert "execute immediate" not in SCHEMA
+
+
+def test_public_function_grants_are_reasserted_after_all_definitions() -> None:
+    hardening = SCHEMA.index(
+        "-- supabase may explicitly grant newly created public functions"
+    )
+    assert hardening > SCHEMA.rindex("create or replace function public.fail_triage_job")
+    assert (
+        "revoke all on function public.approve_triage_proposal(uuid, text, text)\n"
+        "from public, anon, authenticated, service_role;"
+    ) in SCHEMA[hardening:]
+    for signature in (
+        "public.enqueue_triage_job(\n  uuid, text, text, jsonb, text, text\n)",
+        "public.claim_triage_jobs(text, integer, integer)",
+        "public.complete_triage_job(bigint, text, jsonb, text)",
+        "public.fail_triage_job(bigint, text, text, boolean)",
+    ):
+        revoke = f"revoke all on function {signature}"
+        assert revoke in SCHEMA[hardening:]
+        suffix = SCHEMA[hardening:].split(revoke, 1)[1].lstrip()
+        assert suffix.startswith("from public, anon, authenticated, service_role;")
+
+
+def test_queue_tables_have_explicit_fail_closed_rls_policies() -> None:
+    for table in ("triage_job_enqueues", "triage_job_claims"):
+        assert f"create policy {table}_deny_api" in SCHEMA
+    assert SCHEMA.count(
+        "for all to anon, authenticated\nusing (false) with check (false);"
+    ) == 2
+
+
+def test_queue_rpc_rejects_sensitive_keys_at_any_json_depth() -> None:
+    assert "create or replace function public.triage_jsonb_has_prohibited_key" in SCHEMA
+    assert (
+        "or public.triage_jsonb_has_prohibited_key(child_value) then"
+        in SCHEMA
+    )
+    assert (
+        "if public.triage_jsonb_has_prohibited_key(p_payload) then"
+        in SCHEMA
+    )
+    assert (
+        "if public.triage_jsonb_has_prohibited_key(p_result) then"
+        in SCHEMA
+    )
+    assert (
+        "revoke all on function public.triage_jsonb_has_prohibited_key(jsonb)\n"
+        "from public, anon, authenticated, service_role;"
+    ) in SCHEMA
+
+
+def test_live_schema_verification_is_rollback_only_and_covers_safety_boundaries() -> None:
+    assert VERIFICATION_SQL.lstrip().startswith(
+        "-- run after supabase/schema.sql on a disposable supabase project."
+    )
+    assert "\nbegin;" in VERIFICATION_SQL
+    assert "\nrollback;" in VERIFICATION_SQL
+    assert "\ncommit;" not in VERIFICATION_SQL
+    for boundary in (
+        "verify_privileges",
+        "verify_direct_approval_denied",
+        "verify_viewer_denied",
+        "verify_self_approval_denied",
+        "verify_append_only",
+        "verify_queue",
+        "recursive_sensitive_field_rejection",
+    ):
+        assert boundary in VERIFICATION_SQL
 
 
 def test_store_enqueues_canonical_redacted_payload() -> None:

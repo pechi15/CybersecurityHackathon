@@ -982,10 +982,56 @@ create table if not exists public.triage_job_claims (
 
 alter table public.triage_job_enqueues enable row level security;
 alter table public.triage_job_claims enable row level security;
+drop policy if exists triage_job_enqueues_deny_api
+  on public.triage_job_enqueues;
+create policy triage_job_enqueues_deny_api
+on public.triage_job_enqueues for all to anon, authenticated
+using (false) with check (false);
+drop policy if exists triage_job_claims_deny_api
+  on public.triage_job_claims;
+create policy triage_job_claims_deny_api
+on public.triage_job_claims for all to anon, authenticated
+using (false) with check (false);
 revoke all on public.triage_job_enqueues, public.triage_job_claims
 from anon, authenticated;
 grant all on public.triage_job_enqueues, public.triage_job_claims
 to service_role;
+
+create or replace function public.triage_jsonb_has_prohibited_key(
+  p_value jsonb
+)
+returns boolean
+language plpgsql
+immutable
+set search_path = ''
+as $$
+declare
+  child_key text;
+  child_value jsonb;
+begin
+  if jsonb_typeof(p_value) = 'object' then
+    for child_key, child_value in
+      select entry.key, entry.value from jsonb_each(p_value) as entry
+    loop
+      if btrim(lower(child_key)) = any(array[
+        'access_token', 'refresh_token', 'password', 'secret', 'credential',
+        'private_key', 'authorization', 'raw_log', 'raw_payload', 'malware'
+      ]) or public.triage_jsonb_has_prohibited_key(child_value) then
+        return true;
+      end if;
+    end loop;
+  elsif jsonb_typeof(p_value) = 'array' then
+    for child_value in
+      select item.value from jsonb_array_elements(p_value) as item(value)
+    loop
+      if public.triage_jsonb_has_prohibited_key(child_value) then
+        return true;
+      end if;
+    end loop;
+  end if;
+  return false;
+end;
+$$;
 
 create or replace function public.enqueue_triage_job(
   p_workspace_id uuid,
@@ -1021,10 +1067,7 @@ begin
      or octet_length(p_payload::text) > 262144 then
     raise exception 'job payload must be a bounded JSON object';
   end if;
-  if p_payload ?| array[
-    'access_token', 'refresh_token', 'password', 'secret', 'credential',
-    'private_key', 'authorization', 'raw_log', 'raw_payload', 'malware'
-  ] then
+  if public.triage_jsonb_has_prohibited_key(p_payload) then
     raise exception 'job payload contains a prohibited sensitive field';
   end if;
 
@@ -1117,7 +1160,7 @@ begin
       null,
       null
     )
-    on conflict (job_id) do update set
+    on conflict on constraint triage_job_claims_pkey do update set
       worker_id = excluded.worker_id,
       status = 'claimed',
       attempt = excluded.attempt,
@@ -1160,10 +1203,7 @@ begin
      or octet_length(p_result::text) > 16384 then
     raise exception 'bounded result metadata and SHA-256 are required';
   end if;
-  if p_result ?| array[
-    'access_token', 'refresh_token', 'password', 'secret', 'credential',
-    'private_key', 'authorization', 'raw_log', 'raw_payload', 'malware'
-  ] then
+  if public.triage_jsonb_has_prohibited_key(p_result) then
     raise exception 'result contains a prohibited sensitive field';
   end if;
 
@@ -1249,6 +1289,70 @@ revoke all on function public.complete_triage_job(bigint, text, jsonb, text)
 from public;
 revoke all on function public.fail_triage_job(bigint, text, text, boolean)
 from public;
+grant execute on function public.enqueue_triage_job(
+  uuid, text, text, jsonb, text, text
+) to service_role;
+grant execute on function public.claim_triage_jobs(text, integer, integer)
+to service_role;
+grant execute on function public.complete_triage_job(bigint, text, jsonb, text)
+to service_role;
+grant execute on function public.fail_triage_job(bigint, text, text, boolean)
+to service_role;
+
+-- Supabase may explicitly grant newly created public functions to its API
+-- roles. Revoke those grants after every function has been created, then
+-- restore only the intended RPC surface.
+revoke all on function public.set_updated_at()
+from public, anon, authenticated, service_role;
+revoke all on function public.add_workspace_owner()
+from public, anon, authenticated, service_role;
+revoke all on function public.prevent_triage_action_event_mutation()
+from public, anon, authenticated, service_role;
+revoke all on function public.triage_jsonb_has_prohibited_key(jsonb)
+from public, anon, authenticated, service_role;
+
+revoke all on function public.workspace_role(uuid)
+from public, anon, authenticated, service_role;
+revoke all on function public.can_read_workspace(uuid)
+from public, anon, authenticated, service_role;
+revoke all on function public.can_analyze_workspace(uuid)
+from public, anon, authenticated, service_role;
+revoke all on function public.can_approve_workspace(uuid)
+from public, anon, authenticated, service_role;
+revoke all on function public.can_manage_workspace(uuid)
+from public, anon, authenticated, service_role;
+grant execute on function public.workspace_role(uuid)
+to authenticated, service_role;
+grant execute on function public.can_read_workspace(uuid)
+to authenticated, service_role;
+grant execute on function public.can_analyze_workspace(uuid)
+to authenticated, service_role;
+grant execute on function public.can_approve_workspace(uuid)
+to authenticated, service_role;
+grant execute on function public.can_manage_workspace(uuid)
+to authenticated, service_role;
+
+revoke all on function public.replace_graph_scenario(
+  uuid, jsonb, jsonb, jsonb, bigint
+) from public, anon, authenticated, service_role;
+grant execute on function public.replace_graph_scenario(
+  uuid, jsonb, jsonb, jsonb, bigint
+) to authenticated, service_role;
+
+revoke all on function public.approve_triage_proposal(uuid, text, text)
+from public, anon, authenticated, service_role;
+grant execute on function public.approve_triage_proposal(uuid, text, text)
+to authenticated;
+
+revoke all on function public.enqueue_triage_job(
+  uuid, text, text, jsonb, text, text
+) from public, anon, authenticated, service_role;
+revoke all on function public.claim_triage_jobs(text, integer, integer)
+from public, anon, authenticated, service_role;
+revoke all on function public.complete_triage_job(bigint, text, jsonb, text)
+from public, anon, authenticated, service_role;
+revoke all on function public.fail_triage_job(bigint, text, text, boolean)
+from public, anon, authenticated, service_role;
 grant execute on function public.enqueue_triage_job(
   uuid, text, text, jsonb, text, text
 ) to service_role;
