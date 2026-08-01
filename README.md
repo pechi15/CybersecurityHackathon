@@ -72,7 +72,7 @@ python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The sample incident uses [data/sample_topology.json](data/sample_topology.json). In the dashboard, choose an alert location and adjust:
+The dashboard starts with bundled incident datasets and can optionally read scenarios from one configured Supabase workspace. Every source feeds the same Bayesian inference and containment planner. Choose a dataset and alert location, then adjust:
 
 - attacker temperature `τ`;
 - entry lookback;
@@ -81,7 +81,18 @@ The sample incident uses [data/sample_topology.json](data/sample_topology.json).
 - operational-impact weight `λ`;
 - maximum containment operations.
 
-The dashboard colors nodes by inferred compromise probability, displays likely hidden histories, and marks selected quarantines and cuts.
+The dashboard colors nodes by inferred compromise probability, displays likely hidden histories, and marks selected quarantines and cuts. Switching datasets rebuilds the topology and posterior; planner control values remain in place, while an alert node that does not exist in the new graph resets to that dataset's default.
+
+## Included demonstration datasets
+
+| Dataset | Attack theme | Default alert | Purpose |
+|---|---|---|---|
+| Cross-cloud developer compromise | Credentials and CI/CD | Developer workstation | Traversal from developer access through source control, CI, Kubernetes, and customer data |
+| Cloud privilege escalation | Identity compromise | Contractor identity | Federation, privileged cloud roles, control-plane access, and audit-log defense |
+| Branch-office ransomware | Ransomware | Finance laptop | File-share encryption, ERP propagation, and immutable-backup protection |
+| Malicious open-source dependency | Software supply chain | Compromised package | Source, build, registry, production, database, and secret-vault exposure |
+
+These are synthetic scenarios for exercising the model, not calibrated breach forecasts. Their topology values, priors, and costs should be replaced with organization-specific evidence before operational use.
 
 ## One probability model, three different quantities
 
@@ -254,6 +265,22 @@ python -m graph_agent graph.json -o probability-graph.json
 
 ## Topology data
 
+Each JSON file has scenario metadata plus directed nodes and edges:
+
+```json
+{
+  "scenario": {
+    "id": "supply_chain_compromise",
+    "name": "Malicious open-source dependency",
+    "description": "A malicious package reaches the delivery chain.",
+    "default_detected": "oss-package",
+    "source": "local-dataset"
+  }
+}
+```
+
+`default_detected` is the preferred field because it is only a UI starting point. The incoming datasets' `default_compromised` field is accepted as a legacy alias; neither field asserts that the alert node was the entry point. `id` is the stable persistence key, while `name` is the display label. Keep both IDs and names unique within a local catalog or Supabase workspace.
+
 Nodes contain business and technical properties:
 
 ```json
@@ -295,13 +322,18 @@ Only relationships in the attack-capable allowlist participate in traversal. Ope
 ```text
 app.py                              Unified Streamlit dashboard
 data/sample_topology.json           Cross-cloud demonstration topology
+data/scenarios/                     Additional incident datasets
 src/models.py                       Assets and relationship validation
 src/graph_engine.py                 Topology, scoring, paths, and blast radius
 src/containment_planner.py          Belief adapter and bounded optimizer
+src/datasets.py                     Local scenario discovery and validation
+src/supabase_store.py               Workspace-scoped optional scenario adapter
 graph_agent/core.py                 Shared directed softmax primitive
 graph_agent/containment_game.py     Formula derivations and game primitives
 graph_agent/cli.py                  JSON probability CLI
 supabase/schema.sql                 Tenant-scoped optional persistence
+scripts/supabase_sync.py            Trusted scenario list/push/pull CLI
+.streamlit/secrets.toml.example     Server-side connection template
 tests/                              Unit, integration, and dashboard tests
 ```
 
@@ -327,27 +359,56 @@ Tests cover:
 - system and switching impact;
 - finite-horizon joint containment planning;
 - operational weight changing the selected action;
+- persistent footholds remaining active after the attacker moves;
+- every bundled scenario passing metadata, path, posterior, and planner checks;
+- graph and Supabase row round-tripping without changing success probabilities;
+- workspace filters, pagination, and atomic scenario-RPC invocation;
 - graph validation and dashboard startup.
 
 GitHub Actions runs the suite on Python 3.9 and 3.12.
 
 ## Optional Supabase persistence
 
-[supabase/schema.sql](supabase/schema.sql) stores:
+Supabase is optional; all bundled scenarios work without it. The schema follows this key hierarchy:
 
-- workspaces and memberships;
-- assets and relationships;
-- incidents and observations;
-- Bayesian belief snapshots;
-- containment plans, actions, and analyst approval.
+```text
+workspace → scenario/topology → incident → observation → belief → plan/actions
+```
 
-The schema stores security importance separately from node quarantine cost and stores exploit success separately from model-produced attacker choice. Row-level security is enabled on every table with starter workspace-membership policies. Review those policies and role permissions for the deployment before exposing the database to clients.
+[supabase/schema.sql](supabase/schema.sql) stores workspaces and roles, multiple scenario snapshots, directed assets and relationships, incidents and observations, full-precision Bayesian belief snapshots, containment plans, actions, and analyst approval fields. Composite foreign keys prevent an incident or analysis record from being attached across workspaces or to the wrong topology.
+
+### Setup
+
+1. Create a fresh Supabase project and review [supabase/schema.sql](supabase/schema.sql) before running it in the SQL editor. For a nonfresh project, write a versioned migration; `CREATE TABLE IF NOT EXISTS` cannot transform an older schema safely.
+2. Create a workspace and retain its UUID.
+3. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and set `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, and `SUPABASE_WORKSPACE_ID`, or set the same server environment variables.
+4. Install the optional client with `python -m pip install -e '.[supabase]'`. A normal `requirements.txt` installation already includes it.
+5. Start Streamlit and choose **Supabase** under **Topology source**. The dashboard lists and loads scenarios but does not write them.
+
+Use the trusted CLI to synchronize scenario JSON:
+
+```bash
+python scripts/supabase_sync.py list
+python scripts/supabase_sync.py push data/scenarios/ransomware_branch_office.json
+python scripts/supabase_sync.py pull ransomware_branch_office exported.json
+```
+
+Replacement is a single PostgreSQL RPC transaction. It validates duplicate keys and endpoints, scopes every row to the configured workspace, and rolls back on failure. A scenario becomes pinned when an incident references it; import a new scenario ID instead of changing the topology underneath a historical belief or plan.
+
+### Security and persistence scope
+
+The schema stores security importance separately from node quarantine cost and stores conditional traversal success separately from model-produced attacker choice. Row-level security distinguishes viewer, analyst, and owner operations, and incident analysis records are append-only for normal authenticated clients.
+
+The current Streamlit app has no end-user login. Its optional backend secret stays on the server and bypasses row-level security, so remote access must be limited to the fixed configured workspace and a trusted deployment. Never place the secret in browser fields or commit `.streamlit/secrets.toml`. The dashboard is intentionally read-only; only the explicit administrative CLI invokes scenario replacement.
+
+The database schema can hold incidents, beliefs, and plans, but this MVP does not yet save dashboard analyses. A later save workflow should create an incident explicitly and persist full-precision posterior states—not rounded display rows—only after analyst intent.
 
 ## Current limits
 
 - The sample priors, sensor likelihoods, costs, and success probabilities are demonstration estimates, not calibrated production values.
 - Hidden histories are bounded and represent a single traversal footprint; branching attacker control is future work.
 - The optimizer commits to a static action set for a finite horizon rather than solving every adaptive policy.
+- Previously compromised nodes are treated as persistent active footholds unless quarantined; credential revocation and loss of access are not yet modeled as separate actions.
 - The attack graph currently chooses one attack relationship for a repeated source/target pair.
 - Candidate counts are capped to keep dashboard interaction responsive.
 - Suggested actions must be reviewed by a human and translated into real controls through an authorized response process.

@@ -1,13 +1,19 @@
 """Interactive dashboard for the unified probabilistic containment model."""
 
+import json
+import os
+from dataclasses import dataclass
 from html import escape
 from pathlib import Path
+from typing import Any
 
 import streamlit as st
 from pyvis.network import Network
 from streamlit.components.v1 import html as render_html
 
 from src import ContainmentGraph, ContainmentPlan, ContainmentPlanner, IncidentBelief
+from src.datasets import discover_datasets
+from src.supabase_store import SupabaseConfigurationError, SupabaseGraphStore
 
 
 ROOT = Path(__file__).parent
@@ -24,29 +30,136 @@ KIND_COLORS = {
     "database": "#eab308",
     "storage": "#facc15",
     "security_control": "#14b8a6",
-    "software_package": "#f472b6",
 }
 
 
-def app_configuration() -> dict[str, str]:
-    keys = (
-        "SUPABASE_URL",
-        "SUPABASE_SECRET_KEY",
-        "SUPABASE_KEY",
-        "SUPABASE_SERVICE_ROLE_KEY",
-    )
-    values = {key: os.environ.get(key, "") for key in keys}
+@dataclass(frozen=True)
+class DatasetContext:
+    graph: ContainmentGraph
+    source: str
+    dataset_id: str
+    label: str
+    description: str
+    revision: str = ""
+
+
+@st.cache_resource
+def load_local_graph(path: str, modified_ns: int) -> ContainmentGraph:
+    """Cache a bundled graph until its file modification time changes."""
+    del modified_ns
+    return ContainmentGraph.from_json(path)
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_remote_catalog(url: str, key: str, workspace_id: str) -> list[dict[str, Any]]:
+    return SupabaseGraphStore(url, key, workspace_id).list_scenarios()
+
+
+@st.cache_resource
+def load_remote_graph(
+    url: str,
+    key: str,
+    workspace_id: str,
+    scenario_id: str,
+    revision: str,
+) -> ContainmentGraph:
+    del revision
+    return SupabaseGraphStore(url, key, workspace_id).load_graph(scenario_id)
+
+
+def server_configuration() -> dict[str, str]:
+    """Combine server environment and Streamlit secrets without browser input."""
+    names = ("SUPABASE_URL", "SUPABASE_SECRET_KEY", "SUPABASE_WORKSPACE_ID")
+    values = {name: os.environ[name] for name in names if os.environ.get(name)}
     try:
-        for key in keys:
-            if st.secrets.get(key):
-                values[key] = str(st.secrets[key])
+        for name in names:
+            if name in st.secrets and st.secrets[name]:
+                values[name] = str(st.secrets[name])
     except FileNotFoundError:
         pass
     return values
 
 
-def configured_store() -> SupabaseGraphStore:
-    return SupabaseGraphStore.from_environment(app_configuration())
+def local_dataset_context() -> DatasetContext:
+    datasets = discover_datasets(ROOT / "data")
+    if not datasets:
+        raise RuntimeError("No valid local scenario datasets were found")
+    selected_name = st.sidebar.selectbox(
+        "Dataset",
+        list(datasets),
+        key="local_dataset",
+    )
+    path = datasets[selected_name]
+    graph = load_local_graph(str(path), path.stat().st_mtime_ns)
+    return DatasetContext(
+        graph=graph,
+        source="bundled",
+        dataset_id=str(graph.metadata.get("id", path.stem)),
+        label=str(graph.metadata.get("name", selected_name)),
+        description=str(graph.metadata.get("description", "")),
+    )
+
+
+def choose_dataset() -> DatasetContext:
+    """Select a bundled or read-only remote topology with a safe fallback."""
+    config = server_configuration()
+    remote_configured = all(
+        config.get(name)
+        for name in ("SUPABASE_URL", "SUPABASE_SECRET_KEY", "SUPABASE_WORKSPACE_ID")
+    )
+    sources = ["Bundled datasets"]
+    if remote_configured:
+        sources.append("Supabase")
+    source = st.sidebar.radio("Topology source", sources, key="topology_source")
+
+    if source != "Supabase":
+        if not remote_configured:
+            st.sidebar.caption(
+                "Optional Supabase source is disabled until server-side secrets are configured."
+            )
+        return local_dataset_context()
+
+    if st.sidebar.button("Refresh Supabase catalog", key="refresh_supabase"):
+        load_remote_catalog.clear()
+        load_remote_graph.clear()
+    try:
+        url = config["SUPABASE_URL"]
+        key = config["SUPABASE_SECRET_KEY"]
+        workspace_id = config["SUPABASE_WORKSPACE_ID"]
+        catalog = load_remote_catalog(url, key, workspace_id)
+        if not catalog:
+            raise SupabaseConfigurationError(
+                "The configured workspace does not contain a scenario."
+            )
+        by_id = {str(row["id"]): row for row in catalog}
+        scenario_id = st.sidebar.selectbox(
+            "Supabase scenario",
+            list(by_id),
+            format_func=lambda value: str(by_id[value].get("name", value)),
+            key="remote_dataset",
+        )
+        selected = by_id[scenario_id]
+        revision = str(selected.get("revision", selected.get("updated_at", "")))
+        graph = load_remote_graph(url, key, workspace_id, scenario_id, revision)
+        return DatasetContext(
+            graph=graph,
+            source="Supabase (read-only)",
+            dataset_id=scenario_id,
+            label=str(selected.get("name", scenario_id)),
+            description=str(selected.get("description", "")),
+            revision=revision,
+        )
+    except Exception as exc:  # keep the decision model usable on remote failure
+        st.sidebar.error(f"Supabase unavailable: {exc}")
+        st.sidebar.warning("Using a bundled scenario for this run.")
+        fallback = local_dataset_context()
+        return DatasetContext(
+            graph=fallback.graph,
+            source="bundled fallback",
+            dataset_id=fallback.dataset_id,
+            label=fallback.label,
+            description=fallback.description,
+        )
 
 
 def probability_color(probability: float, fallback: str) -> str:
@@ -69,7 +182,6 @@ def render_network(
 ) -> None:
     importance = engine.importance_scores()
     risk = engine.risk_scores()
-    transitions = planner.full_information_transitions(temperature=temperature)
     network = Network(
         height="620px",
         width="100%",
@@ -114,7 +226,10 @@ def render_network(
         )
 
     for edge in engine.relationships:
-        transition = transitions.get((edge.source, edge.target))
+        transition = planner.transition_for_relationship(
+            edge,
+            temperature=temperature,
+        )
         is_cut = (edge.source, edge.target) in plan.cut_edges
         if transition:
             detail = (
@@ -145,7 +260,9 @@ def render_network(
 
 
 st.set_page_config(page_title="Containment Graph", page_icon="🛡️", layout="wide")
-engine = load_graph()
+st.sidebar.markdown("### Topology data")
+dataset = choose_dataset()
+engine = dataset.graph
 planner = ContainmentPlanner(engine)
 
 st.title("Containment Graph")
@@ -153,47 +270,46 @@ st.caption(
     "Infer where an attacker may already have travelled, then balance expected breach loss "
     "against the operational impact of containment."
 )
+st.info(
+    f"**{dataset.label}** · {dataset.source} · "
+    f"{len(engine.assets)} assets · {len(engine.relationships)} directed relationships"
+)
+if dataset.description:
+    st.caption(dataset.description)
 
-source = st.sidebar.radio("Graph source", ["Local datasets", "Supabase"])
-store: SupabaseGraphStore | None = None
-
-if source == "Local datasets":
-    catalog = discover_datasets(ROOT / "data")
-    dataset_name = st.sidebar.selectbox("Incident dataset", list(catalog))
-    engine = ContainmentGraph.from_json(catalog[dataset_name])
-else:
-    try:
-        store = configured_store()
-        remote_scenarios = store.list_scenarios()
-    except (SupabaseConfigurationError, Exception) as exc:
-        st.sidebar.error(f"Supabase is unavailable: {exc}")
-        st.info(
-            "Configure `SUPABASE_URL` and `SUPABASE_SECRET_KEY`, then run "
-            "`supabase/schema.sql` in the Supabase SQL editor."
-        )
-        st.stop()
-    if not remote_scenarios:
-        st.sidebar.warning("No scenarios are stored in Supabase yet.")
-        st.stop()
-    remote_by_name = {row["name"]: row["id"] for row in remote_scenarios}
-    dataset_name = st.sidebar.selectbox("Supabase scenario", list(remote_by_name))
-    engine = store.load_graph(remote_by_name[dataset_name])
-
-st.sidebar.caption(engine.metadata.get("description", ""))
-candidate_nodes = [node for node in engine.assets.values() if node.kind != "external"]
-if not candidate_nodes:
+candidate_ids = [
+    node.id for node in engine.assets.values() if node.kind != "external"
+]
+if not candidate_ids:
     st.error("The topology does not contain an internal node to analyze.")
     st.stop()
-default_index = next(
-    (index for index, node in enumerate(candidate_nodes) if node.status == "suspected"),
-    0,
+default_detected = str(
+    engine.metadata.get("default_detected")
+    or engine.metadata.get("default_compromised")
+    or ""
 )
+if default_detected not in candidate_ids:
+    default_detected = next(
+        (
+            node_id
+            for node_id in candidate_ids
+            if engine.assets[node_id].status in {"confirmed", "suspected"}
+        ),
+        candidate_ids[0],
+    )
+if st.session_state.get("detected_node") not in candidate_ids:
+    st.session_state["detected_node"] = default_detected
+
+st.sidebar.divider()
+st.sidebar.markdown("### Incident model")
 detected = st.sidebar.selectbox(
     "Alert detected at",
-    candidate_nodes,
-    index=default_index,
-    format_func=lambda node: f"{node.name} · {node.status}",
-).id
+    candidate_ids,
+    format_func=lambda node_id: (
+        f"{engine.assets[node_id].name} · {engine.assets[node_id].status}"
+    ),
+    key="detected_node",
+)
 st.sidebar.caption(
     "The alert location is evidence—not an assumption about the original entry point or current location."
 )
@@ -255,13 +371,22 @@ metric_columns[3].metric(
     delta_color="inverse",
 )
 
-graph_tab, plan_tab, uncertainty_tab, paths_tab, inventory_tab, model_tab = st.tabs(
+(
+    graph_tab,
+    plan_tab,
+    uncertainty_tab,
+    paths_tab,
+    inventory_tab,
+    dataset_tab,
+    model_tab,
+) = st.tabs(
     [
         "Graph",
         "Containment plan",
         "Inferred intrusion",
         "Worst-case paths",
         "Asset inventory",
+        "Dataset",
         "Model",
     ]
 )
@@ -333,6 +458,37 @@ with inventory_tab:
         sorted(engine.node_rows(), key=lambda row: row["risk"], reverse=True),
         use_container_width=True,
         hide_index=True,
+    )
+
+with dataset_tab:
+    st.markdown("#### Scenario metadata")
+    st.json(engine.metadata)
+    st.markdown("#### Directed relationships")
+    st.dataframe(
+        [
+            {
+                "source": edge.source,
+                "target": edge.target,
+                "relationship": edge.relationship,
+                "protocol": edge.protocol,
+                "success_probability": edge.success_probability,
+                "blockable": edge.blockable,
+                "disruption_cost": edge.disruption_cost,
+            }
+            for edge in engine.relationships
+        ],
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.download_button(
+        "Download active scenario JSON",
+        data=json.dumps(engine.to_dict(), indent=2) + "\n",
+        file_name=f"{dataset.dataset_id}.json",
+        mime="application/json",
+    )
+    st.caption(
+        "Changing the dataset rebuilds the topology and Bayesian belief. Planner control "
+        "values are retained; an invalid alert node resets to the dataset default."
     )
 
 with model_tab:

@@ -30,7 +30,10 @@ def discover_datasets(data_root: str | Path) -> dict[str, Path]:
         graph = ContainmentGraph.from_json(path)
         scenario_id = str(graph.metadata.get("id", "")).strip()
         name = str(graph.metadata.get("name", "")).strip()
-        default_detected = str(graph.metadata.get("default_compromised", "")).strip()
+        default_detected = str(
+            graph.metadata.get("default_detected")
+            or graph.metadata.get("default_compromised", "")
+        ).strip()
         if not scenario_id or not name or not default_detected:
             raise ValueError(f"{path} requires scenario id, name, and default_compromised")
         if scenario_id in scenario_ids:

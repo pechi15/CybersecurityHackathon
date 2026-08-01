@@ -19,6 +19,9 @@ dashboard = [
   "pyvis>=0.3.2,<1",
   "streamlit>=1.37,<2",
 ]
+supabase = [
+  "supabase>=2,<3",
+]
 dev = [
   "pyvis>=0.3.2,<1",
   "pytest>=8.3,<9",

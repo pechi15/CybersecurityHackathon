@@ -23,8 +23,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from functools import lru_cache
-from itertools import combinations, islice
-from typing import TYPE_CHECKING, Any, Iterable, Mapping
+from itertools import combinations
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping
 
 import networkx as nx
 
@@ -43,6 +43,7 @@ from graph_agent.core import softmax_edge_probabilities
 
 if TYPE_CHECKING:
     from .graph_engine import ContainmentGraph
+    from .models import Relationship
 
 
 DirectedEdge = tuple[str, str]
@@ -169,6 +170,27 @@ class ContainmentPlanner:
 
     def __init__(self, graph: "ContainmentGraph") -> None:
         self.engine = graph
+        # A planner evaluates many defender actions against the same topology.
+        # Snapshot derived graph state once so each candidate does not rebuild
+        # PageRank, betweenness, and the filtered attack graph recursively.
+        self._attack_graph = nx.freeze(graph.attack_graph())
+        self._importance_scores = graph.importance_scores()
+        self._transition_cache: dict[float, dict[DirectedEdge, EdgeTransition]] = {}
+        self._node_operational_cost = {
+            node_id: node.operational_quarantine_cost
+            for node_id, node in graph.assets.items()
+        }
+        self._edge_operational_cost = {
+            (source, target): self._attack_graph[source][target][
+                "relationship"
+            ].disruption_cost
+            for source, target in self._attack_graph.edges()
+        }
+        self._maximum_impact = math.fsum(self._node_operational_cost.values()) + math.fsum(
+            cost
+            for edge, cost in self._edge_operational_cost.items()
+            if self._attack_graph[edge[0]][edge[1]]["relationship"].blockable
+        )
 
     def full_information_transitions(
         self,
@@ -181,10 +203,22 @@ class ContainmentPlanner:
         simulation uses :meth:`attacker_choices`, which hides unvisited node
         values from the attacker.
         """
-        attack_graph = self.engine.attack_graph()
+        if (
+            isinstance(temperature, bool)
+            or not isinstance(temperature, (int, float))
+            or not math.isfinite(float(temperature))
+            or temperature <= 0
+        ):
+            raise ValueError("temperature must be a positive finite number")
+        cache_key = float(temperature)
+        cached = self._transition_cache.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+        attack_graph = self._attack_graph
         importance = {
             node_id: score / 100.0
-            for node_id, score in self.engine.importance_scores().items()
+            for node_id, score in self._importance_scores.items()
         }
         edges = sorted(attack_graph.edges())
         choices = softmax_edge_probabilities(
@@ -208,7 +242,33 @@ class ContainmentPlanner:
                 success_probability=success,
                 transition_probability=choice * success,
             )
-        return result
+        self._transition_cache[cache_key] = result
+        return dict(result)
+
+    def transition_for_relationship(
+        self,
+        relationship: "Relationship",
+        *,
+        temperature: float = 0.25,
+    ) -> EdgeTransition | None:
+        """Return a transition only for the canonical attack relationship.
+
+        A pair of assets can have parallel meanings, such as both an attack
+        connection and an operational ``depends_on`` relationship. Consumers
+        that iterate :attr:`ContainmentGraph.relationships` should use this
+        method instead of looking up a transition by endpoint pair alone. The
+        relationship must be the object selected in this planner's graph.
+        """
+        source = relationship.source
+        target = relationship.target
+        if not self._attack_graph.has_edge(source, target):
+            return None
+        canonical = self._attack_graph[source][target]["relationship"]
+        if canonical is not relationship:
+            return None
+        return self.full_information_transitions(temperature=temperature).get(
+            (source, target)
+        )
 
     def stay_probabilities(self, *, temperature: float = 0.25) -> dict[str, float]:
         """Return failed-attempt probability for each source node."""
@@ -235,7 +295,7 @@ class ContainmentPlanner:
         """
         if source in quarantined_nodes:
             return {}
-        attack_graph = self.engine.attack_graph()
+        attack_graph = self._attack_graph
         if source not in attack_graph:
             return {}
         targets = [
@@ -245,7 +305,7 @@ class ContainmentPlanner:
         ]
         if not targets:
             return {}
-        importance = self.engine.importance_scores()
+        importance = self._importance_scores
         unvisited_values = [
             value / 100.0 for node, value in importance.items() if node not in visited_nodes
         ]
@@ -275,27 +335,48 @@ class ContainmentPlanner:
         """
         if detected_node not in self.engine.assets:
             raise KeyError(f"Unknown detected node: {detected_node}")
-        if max_history < 0 or max_detection_delay < 0 or max_scenarios <= 0:
-            raise ValueError("history, delay, and scenario limits must be non-negative")
+        if max_history < 0 or max_detection_delay < 0:
+            raise ValueError("history and delay limits must be non-negative")
+        if max_scenarios <= 0:
+            raise ValueError("max_scenarios must be positive")
         if not 0 < detection_rate <= 1 or not 0 < delay_decay <= 1:
             raise ValueError("detection_rate and delay_decay must be in (0, 1]")
 
-        attack_graph = self.engine.attack_graph()
+        attack_graph = self._attack_graph
         prefixes: list[list[str]] = [[detected_node]]
         if max_history:
+            path_generators: list[Iterator[list[str]]] = []
             for entry in sorted(self.engine.assets):
                 if entry == detected_node or entry not in attack_graph:
                     continue
                 try:
-                    paths = nx.all_simple_paths(
-                        attack_graph,
-                        entry,
-                        detected_node,
-                        cutoff=max_history,
+                    path_generators.append(
+                        iter(
+                            nx.all_simple_paths(
+                                attack_graph,
+                                entry,
+                                detected_node,
+                                cutoff=max_history,
+                            )
+                        )
                     )
-                    prefixes.extend(list(islice(paths, max_scenarios)))
                 except (nx.NetworkXNoPath, nx.NodeNotFound):
                     continue
+
+            # Consume paths round-robin so max_scenarios is a global work bound
+            # rather than a per-entry multiplier, and no early entry monopolizes
+            # every candidate history.
+            while path_generators and len(prefixes) < max_scenarios:
+                remaining_generators: list[Iterator[list[str]]] = []
+                for paths in path_generators:
+                    try:
+                        prefixes.append(next(paths))
+                        remaining_generators.append(paths)
+                    except (StopIteration, nx.NetworkXNoPath, nx.NodeNotFound):
+                        pass
+                    if len(prefixes) >= max_scenarios:
+                        break
+                path_generators = remaining_generators
 
         suffixes = self._forward_paths(
             attack_graph,
@@ -374,16 +455,16 @@ class ContainmentPlanner:
             raise ValueError("horizon must be non-negative")
         if not 0 <= discount <= 1:
             raise ValueError("discount must be between zero and one")
-        importance = self.engine.importance_scores()
-        attack_graph = self.engine.attack_graph()
+        importance = self._importance_scores
+        attack_graph = self._attack_graph
 
         @lru_cache(maxsize=None)
         def future_value(current: str, visited: frozenset[str], steps: int) -> float:
-            if steps <= 0 or current in quarantined_nodes:
+            if steps <= 0:
                 return 0.0
-            choices = self.attacker_choices(
-                current,
-                visited,
+            choices = self._persistent_foothold_choices(
+                current=current,
+                visited_nodes=visited,
                 cut_edges=cut_edges,
                 quarantined_nodes=quarantined_nodes,
                 temperature=temperature,
@@ -391,8 +472,8 @@ class ContainmentPlanner:
             if not choices:
                 return 0.0
             result = 0.0
-            for target, choice_probability in choices.items():
-                relationship = attack_graph[current][target]["relationship"]
+            for (source, target), choice_probability in choices.items():
+                relationship = attack_graph[source][target]["relationship"]
                 success = relationship.success_probability
                 reward = 0.0 if target in visited else importance[target]
                 next_visited = visited.union({target})
@@ -445,7 +526,7 @@ class ContainmentPlanner:
             discount=discount,
             temperature=temperature,
         )
-        total_importance = max(math.fsum(self.engine.importance_scores().values()), 1.0)
+        total_importance = max(math.fsum(self._importance_scores.values()), 1.0)
         impact_denominator = max(self._maximum_operational_impact(), 1.0)
         best: ContainmentPlan | None = None
         best_key: tuple[Any, ...] | None = None
@@ -563,7 +644,7 @@ class ContainmentPlanner:
         nodes = list(path)
         if len(nodes) <= 1:
             return 1.0
-        attack_graph = self.engine.attack_graph()
+        attack_graph = self._attack_graph
         visited = frozenset({nodes[0]})
         probability = 1.0
         for source, target in zip(nodes, nodes[1:]):
@@ -613,12 +694,17 @@ class ContainmentPlanner:
         max_candidates: int,
         allow_node_quarantine: bool,
     ) -> list[PlanAction]:
-        attack_graph = self.engine.attack_graph()
+        attack_graph = self._attack_graph
         support = {
             node
             for node, probability in belief.location_probability.items()
             if probability > 1e-6
         }
+        support.update(
+            node
+            for node, probability in belief.compromise_probability.items()
+            if probability > 1e-6
+        )
         distances: dict[str, int] = {}
         for source in support:
             if source not in attack_graph:
@@ -653,7 +739,7 @@ class ContainmentPlanner:
                     )
                 )
 
-        importance = self.engine.importance_scores()
+        importance = self._importance_scores
         transitions = self.full_information_transitions(temperature=temperature)
         edge_candidates: list[tuple[float, PlanAction]] = []
         for source, target in sorted(attack_graph.edges()):
@@ -700,35 +786,17 @@ class ContainmentPlanner:
         quarantined_nodes: frozenset[str],
         cut_edges: frozenset[DirectedEdge],
     ) -> float:
-        attack_graph = self.engine.attack_graph()
-        node_cost = {
-            node_id: node.operational_quarantine_cost
-            for node_id, node in self.engine.assets.items()
-        }
-        edge_cost = {
-            (source, target): attack_graph[source][target]["relationship"].disruption_cost
-            for source, target in attack_graph.edges()
-        }
         return containment_impact(
             ContainmentAction(
                 quarantined_nodes=quarantined_nodes,
                 cut_edges=cut_edges,
             ),
-            node_availability_cost=node_cost,
-            edge_availability_cost=edge_cost,
+            node_availability_cost=self._node_operational_cost,
+            edge_availability_cost=self._edge_operational_cost,
         )
 
     def _maximum_operational_impact(self) -> float:
-        attack_graph = self.engine.attack_graph()
-        node_total = math.fsum(
-            node.operational_quarantine_cost for node in self.engine.assets.values()
-        )
-        edge_total = math.fsum(
-            attack_graph[source][target]["relationship"].disruption_cost
-            for source, target in attack_graph.edges()
-            if attack_graph[source][target]["relationship"].blockable
-        )
-        return node_total + edge_total
+        return self._maximum_impact
 
     def _containment_coverage(
         self,
@@ -736,17 +804,59 @@ class ContainmentPlanner:
         quarantined_nodes: frozenset[str],
         cut_edges: frozenset[DirectedEdge],
     ) -> float:
-        graph = self.engine.attack_graph().copy()
+        graph = self._attack_graph.copy()
         graph.remove_nodes_from(node for node in quarantined_nodes if node in graph)
         graph.remove_edges_from(edge for edge in cut_edges if graph.has_edge(*edge))
         coverage = 0.0
         for state, probability in belief.posterior.items():
-            current = str(state.current_node)
             compromised = {str(node) for node in state.compromised_nodes}
-            if current not in graph:
-                coverage += probability
-                continue
-            reachable = nx.descendants(graph, current)
+            active_footholds = compromised.union({str(state.current_node)})
+            reachable: set[str] = set()
+            for foothold in sorted(active_footholds):
+                if foothold in graph:
+                    reachable.update(nx.descendants(graph, foothold))
             if not reachable.difference(compromised):
                 coverage += probability
         return coverage
+
+    def _persistent_foothold_choices(
+        self,
+        *,
+        current: str,
+        visited_nodes: frozenset[str],
+        cut_edges: frozenset[DirectedEdge],
+        quarantined_nodes: frozenset[str],
+        temperature: float,
+    ) -> dict[DirectedEdge, float]:
+        """Choose one attempt from every foothold where access persists.
+
+        ``current`` remains part of the hidden state and is included defensively
+        if a caller supplies a malformed footprint that omits it. Successful
+        movement adds a foothold; it does not remove access to earlier nodes.
+        """
+        unvisited_values = [
+            value / 100.0
+            for node, value in self._importance_scores.items()
+            if node not in visited_nodes
+        ]
+        unknown_value = (
+            math.fsum(unvisited_values) / len(unvisited_values)
+            if unvisited_values
+            else 0.0
+        )
+        expected_values: dict[DirectedEdge, float] = {}
+        active_footholds = visited_nodes.union({current})
+        for source in sorted(active_footholds):
+            if source in quarantined_nodes or source not in self._attack_graph:
+                continue
+            for target in sorted(self._attack_graph.successors(source)):
+                edge = (source, target)
+                if edge in cut_edges or target in quarantined_nodes:
+                    continue
+                expected_values[edge] = (
+                    0.0 if target in visited_nodes else unknown_value
+                )
+        return attacker_action_probabilities(
+            expected_values,
+            temperature=temperature,
+        )

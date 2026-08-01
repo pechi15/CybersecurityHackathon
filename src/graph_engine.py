@@ -59,10 +59,15 @@ class ContainmentGraph:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "ContainmentGraph":
+        metadata = dict(payload.get("scenario") or {})
+        if "default_detected" not in metadata and metadata.get("default_compromised"):
+            # Incoming MVP datasets used this older name. The value denotes the
+            # alert location, not a claim that the attacker entered there.
+            metadata["default_detected"] = metadata["default_compromised"]
         return cls(
             (AssetNode.from_dict(item) for item in payload["nodes"]),
             (Relationship.from_dict(item) for item in payload["edges"]),
-            metadata=payload.get("scenario"),
+            metadata=metadata,
         )
 
     @classmethod
@@ -240,13 +245,17 @@ class ContainmentGraph:
         """Compatibility wrapper around the unified joint containment planner."""
         from .containment_planner import ContainmentPlanner
 
+        if limit < 0:
+            raise ValueError("limit must be non-negative")
+        if limit == 0:
+            return []
         planner = ContainmentPlanner(self)
         belief = planner.infer_incident(compromised_id)
         plan = planner.plan(
             belief,
             operational_weight=0.15,
             max_actions=min(3, max(1, limit)),
-            max_candidates=max(6, limit * 2),
+            max_candidates=min(12, max(6, limit * 2)),
             allow_node_quarantine=False,
         )
         rows = plan.action_rows()

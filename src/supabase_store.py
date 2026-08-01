@@ -36,7 +36,6 @@ def supabase_credentials(
     key = (
         _setting(source, "SUPABASE_SECRET_KEY")
         or _setting(source, "SUPABASE_SERVICE_ROLE_KEY")
-        or _setting(source, "SUPABASE_KEY")
     )
     if not url or not key:
         raise SupabaseConfigurationError(
@@ -113,12 +112,17 @@ class SupabaseGraphStore:
         """List only scenarios belonging to the configured workspace."""
         return self._select_all(
             "scenarios",
-            "id,name,description,source,metadata,updated_at",
+            "id,name,description,source,metadata,revision,updated_at",
             {"workspace_id": self.workspace_id},
             order="name",
         )
 
-    def replace_graph(self, graph: ContainmentGraph) -> dict[str, int | str]:
+    def replace_graph(
+        self,
+        graph: ContainmentGraph,
+        *,
+        expected_revision: int | None = None,
+    ) -> dict[str, int | str]:
         """Atomically replace one topology through the schema's RPC function.
 
         This is intended for trusted CLI/admin use. The Streamlit application is
@@ -142,20 +146,28 @@ class SupabaseGraphStore:
             )
             for index, edge in enumerate(graph.relationships)
         ]
-        self.client.rpc(
+        parameters: dict[str, Any] = {
+            "p_workspace_id": self.workspace_id,
+            "p_scenario": scenario_row,
+            "p_assets": asset_rows,
+            "p_relationships": relationship_rows,
+        }
+        if expected_revision is not None:
+            if expected_revision < 0:
+                raise ValueError("expected_revision must be non-negative")
+            parameters["p_expected_revision"] = expected_revision
+        response = self.client.rpc(
             "replace_graph_scenario",
-            {
-                "p_workspace_id": self.workspace_id,
-                "p_scenario": scenario_row,
-                "p_assets": asset_rows,
-                "p_relationships": relationship_rows,
-            },
+            parameters,
         ).execute()
-        return {
+        result: dict[str, int | str] = {
             "scenario_id": scenario_id,
             "assets": len(asset_rows),
             "relationships": len(relationship_rows),
         }
+        if isinstance(response.data, Mapping) and "revision" in response.data:
+            result["revision"] = int(response.data["revision"])
+        return result
 
     def load_graph(self, scenario_id: str) -> ContainmentGraph:
         scenario_id = scenario_id.strip()

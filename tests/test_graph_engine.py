@@ -37,6 +37,12 @@ def test_recommendations_only_use_blockable_edges(engine: ContainmentGraph) -> N
         assert action["coverage_percent"] > 0
 
 
+def test_zero_containment_limit_returns_without_planning(
+    engine: ContainmentGraph,
+) -> None:
+    assert engine.containment_actions("dev-workstation", limit=0) == []
+
+
 def test_unknown_edge_endpoint_is_rejected() -> None:
     payload = json.loads((ROOT / "data" / "sample_topology.json").read_text(encoding="utf-8"))
     payload["edges"].append({"source": "missing", "target": "internet", "relationship": "trusts"})

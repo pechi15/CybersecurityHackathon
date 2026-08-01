@@ -1,6 +1,7 @@
--- Optional persistence for the unified containment model.
--- RLS is enabled on every table. Review the example membership policies for
--- your identity/tenant model before exposing these tables to a client.
+-- Fresh-install schema for optional Containment Graph persistence.
+-- Hierarchy: workspace -> scenario/topology -> incident -> belief/plan.
+-- For an existing project, convert this file into a reviewed migration instead
+-- of assuming CREATE TABLE IF NOT EXISTS will alter old keys or columns.
 
 create extension if not exists pgcrypto;
 
@@ -16,124 +17,184 @@ create table if not exists public.workspaces (
 create table if not exists public.workspace_members (
   workspace_id uuid not null references public.workspaces(id) on delete cascade,
   user_id uuid not null references auth.users(id) on delete cascade,
-  role text not null default 'analyst' check (role in ('owner', 'analyst', 'viewer')),
+  role text not null default 'analyst'
+    check (role in ('owner', 'analyst', 'viewer')),
   created_at timestamptz not null default now(),
   primary key (workspace_id, user_id)
 );
 
-create table if not exists public.assets (
+create table if not exists public.scenarios (
   workspace_id uuid not null references public.workspaces(id) on delete cascade,
   id text not null,
   name text not null,
-  kind text not null,
-  business_function text not null,
-  provider text not null default 'on-prem',
-  security_importance double precision check (security_importance between 0 and 100),
-  quarantine_cost double precision check (quarantine_cost between 0 and 5),
-  attributes jsonb not null default '{}'::jsonb,
+  description text not null default '',
+  source text not null default 'local-dataset',
+  metadata jsonb not null default '{}'::jsonb,
+  revision bigint not null default 1 check (revision > 0),
+  archived_at timestamptz,
+  created_by uuid default auth.uid() references auth.users(id),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   primary key (workspace_id, id)
 );
 
+create table if not exists public.assets (
+  workspace_id uuid not null,
+  scenario_id text not null,
+  id text not null,
+  name text not null,
+  kind text not null,
+  business_function text not null,
+  provider text not null default 'on-prem',
+  -- Optional materialized score. The source scoring factors remain in attributes.
+  security_importance double precision check (security_importance between 0 and 100),
+  quarantine_cost double precision check (quarantine_cost between 0 and 5),
+  attributes jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (workspace_id, scenario_id, id),
+  foreign key (workspace_id, scenario_id)
+    references public.scenarios(workspace_id, id) on delete cascade
+);
+
 create table if not exists public.relationships (
-  id bigint generated always as identity primary key,
-  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  workspace_id uuid not null,
+  scenario_id text not null,
+  edge_key text not null,
   source_id text not null,
   target_id text not null,
   relationship text not null,
   protocol text not null default 'logical',
-  -- Conditional success after an attempt. Attacker choice probability is
-  -- dynamic model output and must not overwrite this value.
+  -- Conditional traversal success after an attempt. Attacker softmax choice
+  -- and effective transition probabilities are dynamic model outputs.
   success_probability double precision not null default 0
     check (success_probability between 0 and 1),
   blockable boolean not null default true,
-  disruption_cost double precision not null default 1 check (disruption_cost > 0),
+  disruption_cost double precision not null default 1
+    check (disruption_cost > 0),
   probability_provenance text,
   attributes jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  foreign key (workspace_id, source_id)
-    references public.assets(workspace_id, id) on delete cascade,
-  foreign key (workspace_id, target_id)
-    references public.assets(workspace_id, id) on delete cascade,
-  unique (workspace_id, source_id, target_id, relationship)
+  primary key (workspace_id, scenario_id, edge_key),
+  foreign key (workspace_id, scenario_id)
+    references public.scenarios(workspace_id, id) on delete cascade,
+  foreign key (workspace_id, scenario_id, source_id)
+    references public.assets(workspace_id, scenario_id, id) on delete cascade,
+  foreign key (workspace_id, scenario_id, target_id)
+    references public.assets(workspace_id, scenario_id, id) on delete cascade
 );
 
 create table if not exists public.incidents (
   id uuid primary key default gen_random_uuid(),
-  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  workspace_id uuid not null,
+  scenario_id text not null,
   detected_node_id text not null,
-  status text not null default 'open' check (status in ('open', 'contained', 'closed')),
+  status text not null default 'open'
+    check (status in ('open', 'contained', 'closed')),
   model_parameters jsonb not null default '{}'::jsonb,
+  created_by uuid default auth.uid() references auth.users(id),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  foreign key (workspace_id, detected_node_id)
-    references public.assets(workspace_id, id)
+  unique (workspace_id, scenario_id, id),
+  foreign key (workspace_id, scenario_id)
+    references public.scenarios(workspace_id, id) on delete restrict,
+  foreign key (workspace_id, scenario_id, detected_node_id)
+    references public.assets(workspace_id, scenario_id, id) on delete restrict
 );
 
 create table if not exists public.observations (
   id bigint generated always as identity primary key,
-  workspace_id uuid not null references public.workspaces(id) on delete cascade,
-  incident_id uuid not null references public.incidents(id) on delete cascade,
+  workspace_id uuid not null,
+  scenario_id text not null,
+  incident_id uuid not null,
   node_id text not null,
   observed_at timestamptz not null default now(),
   observation_type text not null,
-  confidence double precision not null default 1 check (confidence between 0 and 1),
+  confidence double precision not null default 1
+    check (confidence between 0 and 1),
   evidence jsonb not null default '{}'::jsonb,
-  foreign key (workspace_id, node_id)
-    references public.assets(workspace_id, id)
+  foreign key (workspace_id, scenario_id, incident_id)
+    references public.incidents(workspace_id, scenario_id, id) on delete cascade,
+  foreign key (workspace_id, scenario_id, node_id)
+    references public.assets(workspace_id, scenario_id, id) on delete restrict
 );
 
 create table if not exists public.belief_snapshots (
   id bigint generated always as identity primary key,
-  workspace_id uuid not null references public.workspaces(id) on delete cascade,
-  incident_id uuid not null references public.incidents(id) on delete cascade,
+  workspace_id uuid not null,
+  scenario_id text not null,
+  incident_id uuid not null,
   model_version text not null,
   entry_probability jsonb not null,
   location_probability jsonb not null,
   compromise_probability jsonb not null,
-  posterior_scenarios jsonb not null,
-  created_at timestamptz not null default now()
+  -- Structured full-precision hidden states; never save rounded display rows.
+  posterior_states jsonb not null,
+  created_at timestamptz not null default now(),
+  unique (workspace_id, scenario_id, incident_id, id),
+  foreign key (workspace_id, scenario_id, incident_id)
+    references public.incidents(workspace_id, scenario_id, id) on delete cascade
 );
 
 create table if not exists public.containment_plans (
   id uuid primary key default gen_random_uuid(),
-  workspace_id uuid not null references public.workspaces(id) on delete cascade,
-  incident_id uuid not null references public.incidents(id) on delete cascade,
+  workspace_id uuid not null,
+  scenario_id text not null,
+  incident_id uuid not null,
+  belief_snapshot_id bigint not null,
+  planner_version text not null,
+  planner_parameters jsonb not null default '{}'::jsonb,
   expected_loss_before double precision not null,
   expected_loss_after double precision not null,
-  operational_impact double precision not null,
+  operational_impact double precision not null check (operational_impact >= 0),
   objective double precision not null,
   containment_coverage double precision not null
     check (containment_coverage between 0 and 1),
+  candidates_evaluated integer not null check (candidates_evaluated >= 0),
   optimality_scope text not null,
+  created_by uuid default auth.uid() references auth.users(id),
   approved_by uuid references auth.users(id),
   approved_at timestamptz,
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  unique (workspace_id, scenario_id, incident_id, id),
+  foreign key (workspace_id, scenario_id, incident_id)
+    references public.incidents(workspace_id, scenario_id, id) on delete cascade,
+  foreign key (workspace_id, scenario_id, incident_id, belief_snapshot_id)
+    references public.belief_snapshots(workspace_id, scenario_id, incident_id, id)
+    on delete restrict
 );
 
 create table if not exists public.containment_actions (
   id bigint generated always as identity primary key,
-  workspace_id uuid not null references public.workspaces(id) on delete cascade,
-  plan_id uuid not null references public.containment_plans(id) on delete cascade,
+  workspace_id uuid not null,
+  scenario_id text not null,
+  incident_id uuid not null,
+  plan_id uuid not null,
   kind text not null check (kind in ('node', 'edge')),
   node_id text,
-  relationship_id bigint references public.relationships(id),
+  relationship_key text,
   operational_impact double precision not null check (operational_impact >= 0),
   description text not null,
   created_at timestamptz not null default now(),
   check (
-    (kind = 'node' and node_id is not null and relationship_id is null)
-    or (kind = 'edge' and relationship_id is not null and node_id is null)
+    (kind = 'node' and node_id is not null and relationship_key is null)
+    or (kind = 'edge' and relationship_key is not null and node_id is null)
   ),
-  foreign key (workspace_id, node_id)
-    references public.assets(workspace_id, id)
+  foreign key (workspace_id, scenario_id, incident_id, plan_id)
+    references public.containment_plans(workspace_id, scenario_id, incident_id, id)
+    on delete cascade,
+  foreign key (workspace_id, scenario_id, node_id)
+    references public.assets(workspace_id, scenario_id, id) on delete restrict,
+  foreign key (workspace_id, scenario_id, relationship_key)
+    references public.relationships(workspace_id, scenario_id, edge_key)
+    on delete restrict
 );
 
 create or replace function public.set_updated_at()
 returns trigger
 language plpgsql
+set search_path = public, pg_temp
 as $$
 begin
   new.updated_at = now();
@@ -141,49 +202,250 @@ begin
 end;
 $$;
 
+create or replace function public.add_workspace_owner()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  if new.created_by is not null then
+    insert into public.workspace_members(workspace_id, user_id, role)
+    values (new.id, new.created_by, 'owner')
+    on conflict (workspace_id, user_id) do update set role = 'owner';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists workspaces_add_owner on public.workspaces;
+create trigger workspaces_add_owner
+after insert on public.workspaces
+for each row execute function public.add_workspace_owner();
+
 drop trigger if exists workspaces_set_updated_at on public.workspaces;
-create trigger workspaces_set_updated_at
-before update on public.workspaces
+create trigger workspaces_set_updated_at before update on public.workspaces
 for each row execute function public.set_updated_at();
-
+drop trigger if exists scenarios_set_updated_at on public.scenarios;
+create trigger scenarios_set_updated_at before update on public.scenarios
+for each row execute function public.set_updated_at();
 drop trigger if exists assets_set_updated_at on public.assets;
-create trigger assets_set_updated_at
-before update on public.assets
+create trigger assets_set_updated_at before update on public.assets
 for each row execute function public.set_updated_at();
-
 drop trigger if exists relationships_set_updated_at on public.relationships;
-create trigger relationships_set_updated_at
-before update on public.relationships
+create trigger relationships_set_updated_at before update on public.relationships
 for each row execute function public.set_updated_at();
-
 drop trigger if exists incidents_set_updated_at on public.incidents;
-create trigger incidents_set_updated_at
-before update on public.incidents
+create trigger incidents_set_updated_at before update on public.incidents
 for each row execute function public.set_updated_at();
 
-create or replace function public.is_workspace_member(target_workspace uuid)
-returns boolean
+create or replace function public.workspace_role(target_workspace uuid)
+returns text
 language sql
 stable
 security definer
 set search_path = public, pg_temp
 as $$
-  select exists (
-    select 1
-    from public.workspace_members
-    where workspace_id = target_workspace and user_id = auth.uid()
-  ) or exists (
-    select 1
-    from public.workspaces
-    where id = target_workspace and created_by = auth.uid()
+  select coalesce(
+    (
+      select 'owner'::text
+      from public.workspaces
+      where id = target_workspace and created_by = auth.uid()
+    ),
+    (
+      select role
+      from public.workspace_members
+      where workspace_id = target_workspace and user_id = auth.uid()
+    )
   );
 $$;
 
-revoke all on function public.is_workspace_member(uuid) from public;
-grant execute on function public.is_workspace_member(uuid) to authenticated;
+create or replace function public.can_read_workspace(target_workspace uuid)
+returns boolean language sql stable security definer
+set search_path = public, pg_temp
+as $$
+  select public.workspace_role(target_workspace) is not null;
+$$;
+
+create or replace function public.can_analyze_workspace(target_workspace uuid)
+returns boolean language sql stable security definer
+set search_path = public, pg_temp
+as $$
+  select coalesce(public.workspace_role(target_workspace) in ('owner', 'analyst'), false);
+$$;
+
+create or replace function public.can_manage_workspace(target_workspace uuid)
+returns boolean language sql stable security definer
+set search_path = public, pg_temp
+as $$
+  select coalesce(public.workspace_role(target_workspace) = 'owner', false);
+$$;
+
+revoke all on function public.workspace_role(uuid) from public;
+revoke all on function public.can_read_workspace(uuid) from public;
+revoke all on function public.can_analyze_workspace(uuid) from public;
+revoke all on function public.can_manage_workspace(uuid) from public;
+grant execute on function public.workspace_role(uuid) to authenticated, service_role;
+grant execute on function public.can_read_workspace(uuid) to authenticated, service_role;
+grant execute on function public.can_analyze_workspace(uuid) to authenticated, service_role;
+grant execute on function public.can_manage_workspace(uuid) to authenticated, service_role;
+
+-- One transaction validates and replaces a topology snapshot. Existing
+-- incidents pin a scenario: import a new scenario ID instead of changing the
+-- graph underneath historical beliefs and plans.
+create or replace function public.replace_graph_scenario(
+  p_workspace_id uuid,
+  p_scenario jsonb,
+  p_assets jsonb,
+  p_relationships jsonb,
+  p_expected_revision bigint default null
+)
+returns jsonb
+language plpgsql
+security invoker
+set search_path = public, pg_temp
+as $$
+declare
+  scenario_key text := nullif(trim(p_scenario->>'id'), '');
+  old_revision bigint;
+  next_revision bigint;
+begin
+  if coalesce(auth.role(), '') <> 'service_role'
+     and not public.can_manage_workspace(p_workspace_id) then
+    raise exception 'workspace owner permission required';
+  end if;
+  if scenario_key is null then
+    raise exception 'scenario.id is required';
+  end if;
+  if jsonb_typeof(p_assets) <> 'array' or jsonb_typeof(p_relationships) <> 'array' then
+    raise exception 'assets and relationships must be JSON arrays';
+  end if;
+  if p_scenario ? 'workspace_id'
+     and p_scenario->>'workspace_id' <> p_workspace_id::text then
+    raise exception 'scenario workspace does not match scoped store';
+  end if;
+  if (
+    select count(*) <> count(distinct asset->>'id')
+    from jsonb_array_elements(p_assets) as asset
+  ) then
+    raise exception 'duplicate or null asset id';
+  end if;
+  if (
+    select count(*) <> count(distinct edge->>'edge_key')
+    from jsonb_array_elements(p_relationships) as edge
+  ) then
+    raise exception 'duplicate or null edge_key';
+  end if;
+  if exists (
+    select 1
+    from jsonb_array_elements(p_relationships) as edge
+    where not exists (
+      select 1 from jsonb_array_elements(p_assets) as asset
+      where asset->>'id' = edge->>'source_id'
+    ) or not exists (
+      select 1 from jsonb_array_elements(p_assets) as asset
+      where asset->>'id' = edge->>'target_id'
+    )
+  ) then
+    raise exception 'relationship contains an unknown endpoint';
+  end if;
+
+  select revision into old_revision
+  from public.scenarios
+  where workspace_id = p_workspace_id and id = scenario_key
+  for update;
+
+  if old_revision is not null and exists (
+    select 1 from public.incidents
+    where workspace_id = p_workspace_id and scenario_id = scenario_key
+  ) then
+    raise exception 'scenario is pinned by an incident; import under a new id';
+  end if;
+  if p_expected_revision is not null
+     and coalesce(old_revision, 0) <> p_expected_revision then
+    raise exception 'stale scenario revision: expected %, found %',
+      p_expected_revision, coalesce(old_revision, 0);
+  end if;
+  next_revision := coalesce(old_revision + 1, 1);
+
+  insert into public.scenarios(
+    workspace_id, id, name, description, source, metadata, revision
+  ) values (
+    p_workspace_id,
+    scenario_key,
+    coalesce(nullif(p_scenario->>'name', ''), scenario_key),
+    coalesce(p_scenario->>'description', ''),
+    coalesce(nullif(p_scenario->>'source', ''), 'local-dataset'),
+    coalesce(p_scenario->'metadata', '{}'::jsonb),
+    next_revision
+  )
+  on conflict (workspace_id, id) do update set
+    name = excluded.name,
+    description = excluded.description,
+    source = excluded.source,
+    metadata = excluded.metadata,
+    revision = excluded.revision,
+    archived_at = null;
+
+  delete from public.relationships
+  where workspace_id = p_workspace_id and scenario_id = scenario_key;
+  delete from public.assets
+  where workspace_id = p_workspace_id and scenario_id = scenario_key;
+
+  insert into public.assets(
+    workspace_id, scenario_id, id, name, kind, business_function,
+    provider, security_importance, quarantine_cost, attributes
+  )
+  select
+    p_workspace_id,
+    scenario_key,
+    asset->>'id',
+    asset->>'name',
+    asset->>'kind',
+    asset->>'business_function',
+    coalesce(nullif(asset->>'provider', ''), 'on-prem'),
+    nullif(asset->>'security_importance', '')::double precision,
+    nullif(asset->>'quarantine_cost', '')::double precision,
+    coalesce(asset->'attributes', '{}'::jsonb)
+  from jsonb_array_elements(p_assets) as asset;
+
+  insert into public.relationships(
+    workspace_id, scenario_id, edge_key, source_id, target_id,
+    relationship, protocol, success_probability, blockable,
+    disruption_cost, probability_provenance, attributes
+  )
+  select
+    p_workspace_id,
+    scenario_key,
+    edge->>'edge_key',
+    edge->>'source_id',
+    edge->>'target_id',
+    edge->>'relationship',
+    coalesce(nullif(edge->>'protocol', ''), 'logical'),
+    coalesce((edge->>'success_probability')::double precision, 0),
+    coalesce((edge->>'blockable')::boolean, true),
+    coalesce((edge->>'disruption_cost')::double precision, 1),
+    edge->>'probability_provenance',
+    coalesce(edge->'attributes', '{}'::jsonb)
+  from jsonb_array_elements(p_relationships) as edge;
+
+  return jsonb_build_object(
+    'scenario_id', scenario_key,
+    'revision', next_revision,
+    'assets', jsonb_array_length(p_assets),
+    'relationships', jsonb_array_length(p_relationships)
+  );
+end;
+$$;
+
+revoke all on function public.replace_graph_scenario(uuid, jsonb, jsonb, jsonb, bigint)
+from public;
+grant execute on function public.replace_graph_scenario(uuid, jsonb, jsonb, jsonb, bigint)
+to authenticated, service_role;
 
 alter table public.workspaces enable row level security;
 alter table public.workspace_members enable row level security;
+alter table public.scenarios enable row level security;
 alter table public.assets enable row level security;
 alter table public.relationships enable row level security;
 alter table public.incidents enable row level security;
@@ -192,83 +454,141 @@ alter table public.belief_snapshots enable row level security;
 alter table public.containment_plans enable row level security;
 alter table public.containment_actions enable row level security;
 
-create policy "workspace creators and members can read workspaces"
-on public.workspaces for select to authenticated
-using (created_by = auth.uid() or public.is_workspace_member(id));
-
-create policy "users can create workspaces"
-on public.workspaces for insert to authenticated
+-- Idempotent policy recreation for fresh installs and schema iteration.
+drop policy if exists workspaces_read on public.workspaces;
+create policy workspaces_read on public.workspaces for select to authenticated
+using (public.can_read_workspace(id));
+drop policy if exists workspaces_insert on public.workspaces;
+create policy workspaces_insert on public.workspaces for insert to authenticated
 with check (created_by = auth.uid());
+drop policy if exists workspaces_update on public.workspaces;
+create policy workspaces_update on public.workspaces for update to authenticated
+using (public.can_manage_workspace(id)) with check (public.can_manage_workspace(id));
+drop policy if exists workspaces_delete on public.workspaces;
+create policy workspaces_delete on public.workspaces for delete to authenticated
+using (public.can_manage_workspace(id));
 
-create policy "workspace members can read memberships"
-on public.workspace_members for select to authenticated
-using (user_id = auth.uid() or public.is_workspace_member(workspace_id));
+drop policy if exists workspace_members_read on public.workspace_members;
+create policy workspace_members_read on public.workspace_members for select to authenticated
+using (public.can_read_workspace(workspace_id));
+drop policy if exists workspace_members_insert on public.workspace_members;
+create policy workspace_members_insert on public.workspace_members for insert to authenticated
+with check (public.can_manage_workspace(workspace_id));
+drop policy if exists workspace_members_update on public.workspace_members;
+create policy workspace_members_update on public.workspace_members for update to authenticated
+using (public.can_manage_workspace(workspace_id))
+with check (public.can_manage_workspace(workspace_id));
+drop policy if exists workspace_members_delete on public.workspace_members;
+create policy workspace_members_delete on public.workspace_members for delete to authenticated
+using (public.can_manage_workspace(workspace_id));
 
-create policy "workspace owners can manage memberships"
-on public.workspace_members for all to authenticated
-using (
-  exists (
-    select 1 from public.workspaces as workspace
-    where workspace.id = workspace_members.workspace_id
-      and workspace.created_by = auth.uid()
-  )
-)
-with check (
-  exists (
-    select 1 from public.workspaces as workspace
-    where workspace.id = workspace_members.workspace_id
-      and workspace.created_by = auth.uid()
-  )
-);
+-- Topology snapshots are owner-managed and member-readable.
+drop policy if exists scenarios_read on public.scenarios;
+create policy scenarios_read on public.scenarios for select to authenticated
+using (public.can_read_workspace(workspace_id));
+drop policy if exists scenarios_insert on public.scenarios;
+create policy scenarios_insert on public.scenarios for insert to authenticated
+with check (public.can_manage_workspace(workspace_id));
+drop policy if exists scenarios_update on public.scenarios;
+create policy scenarios_update on public.scenarios for update to authenticated
+using (public.can_manage_workspace(workspace_id))
+with check (public.can_manage_workspace(workspace_id));
+drop policy if exists scenarios_delete on public.scenarios;
+create policy scenarios_delete on public.scenarios for delete to authenticated
+using (public.can_manage_workspace(workspace_id));
 
--- All incident data is scoped through workspace membership. Production systems
--- may split these policies further by owner/analyst/viewer role.
-create policy "members can access assets"
-on public.assets for all to authenticated
-using (public.is_workspace_member(workspace_id))
-with check (public.is_workspace_member(workspace_id));
+drop policy if exists assets_read on public.assets;
+create policy assets_read on public.assets for select to authenticated
+using (public.can_read_workspace(workspace_id));
+drop policy if exists assets_insert on public.assets;
+create policy assets_insert on public.assets for insert to authenticated
+with check (public.can_manage_workspace(workspace_id));
+drop policy if exists assets_update on public.assets;
+create policy assets_update on public.assets for update to authenticated
+using (public.can_manage_workspace(workspace_id))
+with check (public.can_manage_workspace(workspace_id));
+drop policy if exists assets_delete on public.assets;
+create policy assets_delete on public.assets for delete to authenticated
+using (public.can_manage_workspace(workspace_id));
 
-create policy "members can access relationships"
-on public.relationships for all to authenticated
-using (public.is_workspace_member(workspace_id))
-with check (public.is_workspace_member(workspace_id));
+drop policy if exists relationships_read on public.relationships;
+create policy relationships_read on public.relationships for select to authenticated
+using (public.can_read_workspace(workspace_id));
+drop policy if exists relationships_insert on public.relationships;
+create policy relationships_insert on public.relationships for insert to authenticated
+with check (public.can_manage_workspace(workspace_id));
+drop policy if exists relationships_update on public.relationships;
+create policy relationships_update on public.relationships for update to authenticated
+using (public.can_manage_workspace(workspace_id))
+with check (public.can_manage_workspace(workspace_id));
+drop policy if exists relationships_delete on public.relationships;
+create policy relationships_delete on public.relationships for delete to authenticated
+using (public.can_manage_workspace(workspace_id));
 
-create policy "members can access incidents"
-on public.incidents for all to authenticated
-using (public.is_workspace_member(workspace_id))
-with check (public.is_workspace_member(workspace_id));
+-- Analysts may create/update incidents. Evidence, beliefs, plans, and actions
+-- are append-only from the authenticated client.
+drop policy if exists incidents_read on public.incidents;
+create policy incidents_read on public.incidents for select to authenticated
+using (public.can_read_workspace(workspace_id));
+drop policy if exists incidents_insert on public.incidents;
+create policy incidents_insert on public.incidents for insert to authenticated
+with check (public.can_analyze_workspace(workspace_id));
+drop policy if exists incidents_update on public.incidents;
+create policy incidents_update on public.incidents for update to authenticated
+using (public.can_analyze_workspace(workspace_id))
+with check (public.can_analyze_workspace(workspace_id));
 
-create policy "members can access observations"
-on public.observations for all to authenticated
-using (public.is_workspace_member(workspace_id))
-with check (public.is_workspace_member(workspace_id));
+drop policy if exists observations_read on public.observations;
+create policy observations_read on public.observations for select to authenticated
+using (public.can_read_workspace(workspace_id));
+drop policy if exists observations_insert on public.observations;
+create policy observations_insert on public.observations for insert to authenticated
+with check (public.can_analyze_workspace(workspace_id));
 
-create policy "members can access belief snapshots"
-on public.belief_snapshots for all to authenticated
-using (public.is_workspace_member(workspace_id))
-with check (public.is_workspace_member(workspace_id));
+drop policy if exists belief_snapshots_read on public.belief_snapshots;
+create policy belief_snapshots_read on public.belief_snapshots for select to authenticated
+using (public.can_read_workspace(workspace_id));
+drop policy if exists belief_snapshots_insert on public.belief_snapshots;
+create policy belief_snapshots_insert on public.belief_snapshots for insert to authenticated
+with check (public.can_analyze_workspace(workspace_id));
 
-create policy "members can access containment plans"
-on public.containment_plans for all to authenticated
-using (public.is_workspace_member(workspace_id))
-with check (public.is_workspace_member(workspace_id));
+drop policy if exists containment_plans_read on public.containment_plans;
+create policy containment_plans_read on public.containment_plans for select to authenticated
+using (public.can_read_workspace(workspace_id));
+drop policy if exists containment_plans_insert on public.containment_plans;
+create policy containment_plans_insert on public.containment_plans for insert to authenticated
+with check (public.can_analyze_workspace(workspace_id));
 
-create policy "members can access containment actions"
-on public.containment_actions for all to authenticated
-using (public.is_workspace_member(workspace_id))
-with check (public.is_workspace_member(workspace_id));
+drop policy if exists containment_actions_read on public.containment_actions;
+create policy containment_actions_read on public.containment_actions for select to authenticated
+using (public.can_read_workspace(workspace_id));
+drop policy if exists containment_actions_insert on public.containment_actions;
+create policy containment_actions_insert on public.containment_actions for insert to authenticated
+with check (public.can_analyze_workspace(workspace_id));
 
+revoke all on public.workspaces, public.workspace_members, public.scenarios,
+  public.assets, public.relationships, public.incidents, public.observations,
+  public.belief_snapshots, public.containment_plans, public.containment_actions
+from anon;
+grant select, insert, update, delete on public.workspaces, public.workspace_members,
+  public.scenarios, public.assets, public.relationships, public.incidents,
+  public.observations, public.belief_snapshots, public.containment_plans,
+  public.containment_actions to authenticated;
+grant usage, select on all sequences in schema public to authenticated;
+
+create index if not exists scenarios_workspace_name_idx
+  on public.scenarios(workspace_id, name) where archived_at is null;
 create index if not exists assets_kind_idx
-  on public.assets(workspace_id, kind);
+  on public.assets(workspace_id, scenario_id, kind);
 create index if not exists relationships_source_idx
-  on public.relationships(workspace_id, source_id);
+  on public.relationships(workspace_id, scenario_id, source_id);
 create index if not exists relationships_target_idx
-  on public.relationships(workspace_id, target_id);
+  on public.relationships(workspace_id, scenario_id, target_id);
 create index if not exists incidents_workspace_status_idx
-  on public.incidents(workspace_id, status);
+  on public.incidents(workspace_id, scenario_id, status);
 create index if not exists observations_incident_time_idx
-  on public.observations(incident_id, observed_at desc);
+  on public.observations(workspace_id, scenario_id, incident_id, observed_at desc);
 create index if not exists belief_snapshots_incident_time_idx
-  on public.belief_snapshots(incident_id, created_at desc);
+  on public.belief_snapshots(workspace_id, scenario_id, incident_id, created_at desc);
 create index if not exists containment_plans_incident_time_idx
-  on public.containment_plans(incident_id, created_at desc);
+  on public.containment_plans(workspace_id, scenario_id, incident_id, created_at desc);
