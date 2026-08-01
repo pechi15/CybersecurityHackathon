@@ -13,7 +13,6 @@ from typing import Any
 import networkx as nx
 import streamlit as st
 from pyvis.network import Network
-from streamlit.components.v1 import html as render_html
 
 from src import ContainmentGraph, ContainmentPlan, ContainmentPlanner, IncidentBelief
 from src.datasets import discover_datasets
@@ -608,7 +607,7 @@ def render_network(
             }
         )
     )
-    render_html(network.generate_html(), height=720, scrolling=False)
+    st.iframe(network.generate_html(), height=720)
 
 
 def triage_runtime(engine: ContainmentGraph, selected: str) -> tuple[TriageAgent, str]:
