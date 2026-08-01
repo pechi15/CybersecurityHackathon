@@ -24,12 +24,29 @@ KIND_COLORS = {
     "database": "#eab308",
     "storage": "#facc15",
     "security_control": "#14b8a6",
+    "software_package": "#f472b6",
 }
 
 
-@st.cache_resource
-def load_graph() -> ContainmentGraph:
-    return ContainmentGraph.from_json(ROOT / "data" / "sample_topology.json")
+def app_configuration() -> dict[str, str]:
+    keys = (
+        "SUPABASE_URL",
+        "SUPABASE_SECRET_KEY",
+        "SUPABASE_KEY",
+        "SUPABASE_SERVICE_ROLE_KEY",
+    )
+    values = {key: os.environ.get(key, "") for key in keys}
+    try:
+        for key in keys:
+            if st.secrets.get(key):
+                values[key] = str(st.secrets[key])
+    except FileNotFoundError:
+        pass
+    return values
+
+
+def configured_store() -> SupabaseGraphStore:
+    return SupabaseGraphStore.from_environment(app_configuration())
 
 
 def probability_color(probability: float, fallback: str) -> str:
@@ -137,6 +154,32 @@ st.caption(
     "against the operational impact of containment."
 )
 
+source = st.sidebar.radio("Graph source", ["Local datasets", "Supabase"])
+store: SupabaseGraphStore | None = None
+
+if source == "Local datasets":
+    catalog = discover_datasets(ROOT / "data")
+    dataset_name = st.sidebar.selectbox("Incident dataset", list(catalog))
+    engine = ContainmentGraph.from_json(catalog[dataset_name])
+else:
+    try:
+        store = configured_store()
+        remote_scenarios = store.list_scenarios()
+    except (SupabaseConfigurationError, Exception) as exc:
+        st.sidebar.error(f"Supabase is unavailable: {exc}")
+        st.info(
+            "Configure `SUPABASE_URL` and `SUPABASE_SECRET_KEY`, then run "
+            "`supabase/schema.sql` in the Supabase SQL editor."
+        )
+        st.stop()
+    if not remote_scenarios:
+        st.sidebar.warning("No scenarios are stored in Supabase yet.")
+        st.stop()
+    remote_by_name = {row["name"]: row["id"] for row in remote_scenarios}
+    dataset_name = st.sidebar.selectbox("Supabase scenario", list(remote_by_name))
+    engine = store.load_graph(remote_by_name[dataset_name])
+
+st.sidebar.caption(engine.metadata.get("description", ""))
 candidate_nodes = [node for node in engine.assets.values() if node.kind != "external"]
 if not candidate_nodes:
     st.error("The topology does not contain an internal node to analyze.")

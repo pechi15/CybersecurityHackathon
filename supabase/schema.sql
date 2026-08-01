@@ -9,7 +9,8 @@ create table if not exists public.workspaces (
   name text not null,
   created_by uuid not null default auth.uid() references auth.users(id),
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  primary key (scenario_id, id)
 );
 
 create table if not exists public.workspace_members (
