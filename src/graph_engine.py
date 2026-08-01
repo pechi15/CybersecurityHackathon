@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from dataclasses import asdict
-from itertools import islice
+from itertools import combinations, islice
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 import networkx as nx
 
@@ -33,6 +34,32 @@ ATTACK_RELATIONSHIPS = {
     "trusts",
 }
 
+# Operational dependencies are intentionally kept out of the attack graph.
+# Every edge follows the convention consumer -> provider.  Consequently, the
+# services affected by a provider outage are its ancestors, not descendants.
+OPERATIONAL_DEPENDENCY_RELATIONSHIPS = {
+    "depends_on",
+    "hosted_on",
+    "reports_to",
+    "routes_through",
+    "runs_on",
+    "stores_in",
+    "uses",
+}
+
+CRITICAL_SERVICE_KINDS = {
+    "control_plane",
+    "database",
+    "dns",
+    "identity_service",
+    "logging",
+    "orchestrator",
+}
+
+
+class StaleGraphSnapshotError(RuntimeError):
+    """Raised when a decision requires a fresher infrastructure snapshot."""
+
 
 class ContainmentGraph:
     """A typed infrastructure graph with explainable scoring."""
@@ -56,6 +83,30 @@ class ContainmentGraph:
             if edge.source not in self.assets or edge.target not in self.assets:
                 raise ValueError(f"Unknown endpoint in edge {edge.source} -> {edge.target}")
             self.graph.add_edge(edge.source, edge.target, relationship=edge)
+
+        # Keep purpose-built views so attack traversal can never accidentally
+        # treat an availability dependency as evidence of attacker movement (or
+        # vice versa).  ``self.graph`` remains the compatibility view containing
+        # every typed relationship.
+        self._dependency_graph = nx.DiGraph()
+        self._dependency_graph.add_nodes_from(self.assets)
+        self._attack_graph = nx.DiGraph()
+        self._attack_graph.add_nodes_from(self.assets)
+        for edge in self.relationships:
+            if edge.relationship in OPERATIONAL_DEPENDENCY_RELATIONSHIPS:
+                self._dependency_graph.add_edge(
+                    edge.source, edge.target, relationship=edge
+                )
+            if edge.relationship in ATTACK_RELATIONSHIPS:
+                existing = self._attack_graph.get_edge_data(edge.source, edge.target)
+                if (
+                    existing is None
+                    or edge.attack_probability
+                    > existing["relationship"].attack_probability
+                ):
+                    self._attack_graph.add_edge(
+                        edge.source, edge.target, relationship=edge
+                    )
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "ContainmentGraph":
@@ -82,6 +133,59 @@ class ContainmentGraph:
             "edges": [asdict(edge) for edge in self.relationships],
         }
 
+    def dependency_graph(self) -> nx.DiGraph:
+        """Return the operational graph using consumer -> provider semantics.
+
+        The returned graph is a copy so callers cannot mutate the model's
+        internal dependency view.
+        """
+
+        return self._dependency_graph.copy()
+
+    # A descriptive alias for callers which want to make the distinction from
+    # the attack graph explicit.
+    operational_dependency_graph = dependency_graph
+
+    def operational_dependents(
+        self, provider_id: str, *, include_provider: bool = False
+    ) -> set[str]:
+        """Return consumers affected by an outage of ``provider_id``.
+
+        Because dependencies point from consumer to provider, reverse impact is
+        represented by ancestors in the dependency graph.
+        """
+
+        if provider_id not in self.assets:
+            raise KeyError(f"Unknown provider node: {provider_id}")
+        affected = set(nx.ancestors(self._dependency_graph, provider_id))
+        if include_provider:
+            affected.add(provider_id)
+        return affected
+
+    def outage_impact(
+        self,
+        provider_id: str,
+        impacts: Mapping[str, float] | None = None,
+        *,
+        include_provider: bool = True,
+    ) -> dict[str, Any]:
+        """Calculate provider outage impact once for each affected entity."""
+
+        impact_by_entity = (
+            self.business_impact_scores() if impacts is None else impacts
+        )
+        affected = self.operational_dependents(
+            provider_id, include_provider=include_provider
+        )
+        return {
+            "provider": provider_id,
+            "affected_entities": sorted(affected),
+            "total_impact": round(
+                sum(float(impact_by_entity.get(node_id, 0.0)) for node_id in affected),
+                4,
+            ),
+        }
+
     def dependency_influence(self) -> dict[str, float]:
         """Return a 0-5 structural influence score.
 
@@ -91,7 +195,9 @@ class ContainmentGraph:
         """
         if not self.assets:
             return {}
-        structural_graph = nx.DiGraph(self.graph)
+        structural_graph = self._dependency_graph
+        if structural_graph.number_of_edges() == 0:
+            return {node_id: 0.0 for node_id in self.assets}
         pagerank = self._pagerank(structural_graph)
         betweenness = nx.betweenness_centrality(structural_graph)
 
@@ -134,6 +240,14 @@ class ContainmentGraph:
         return scores
 
     def importance_scores(self) -> dict[str, float]:
+        """Return legacy 0-100 business-impact scores.
+
+        Historical callers use ``importance`` for outage/business impact.  New
+        code should prefer :meth:`business_impact_scores` and use
+        :meth:`attack_importance_scores` for how attractive/exposed a node is to
+        attack.  Neither value is evidence that an entity is compromised.
+        """
+
         influence = self.dependency_influence()
         result: dict[str, float] = {}
         for node_id, node in self.assets.items():
@@ -151,20 +265,83 @@ class ContainmentGraph:
             result[node_id] = round(weighted_zero_to_five * 20, 1)
         return result
 
+    def business_impact_scores(self) -> dict[str, float]:
+        """Return 0-100 loss/availability impact, separate from attack chance."""
+
+        return self.importance_scores()
+
+    @staticmethod
+    def _explicit_attack_likelihood(node: AssetNode) -> float | None:
+        """Read a first-class or metadata likelihood without requiring it."""
+
+        value = getattr(node, "attack_likelihood", None)
+        if value is None:
+            value = node.metadata.get("attack_likelihood")
+        if value is None:
+            return None
+        numeric = float(value)
+        if not 0 <= numeric <= 1:
+            raise ValueError(f"{node.id}.attack_likelihood must be between 0 and 1")
+        return numeric
+
+    def attack_likelihood_scores(self) -> dict[str, float]:
+        """Return a 0-1 attack-attractiveness/exposure score per node.
+
+        This score answers "where is an attack comparatively likely to be
+        attempted?"  It deliberately excludes ``compromise_confidence`` and all
+        business-impact factors.  An explicit node ``attack_likelihood`` wins;
+        otherwise the fallback combines vulnerability, exposure, privilege
+        attractiveness, and reachability and must be treated as an uncalibrated
+        prioritisation score rather than a probability.
+        """
+
+        externally_reachable = self.reachable_from_external()
+        result: dict[str, float] = {}
+        for node_id, node in self.assets.items():
+            explicit = self._explicit_attack_likelihood(node)
+            if explicit is not None:
+                result[node_id] = round(explicit, 3)
+                continue
+
+            attractiveness = node.metadata.get(
+                "attack_attractiveness", node.privilege_level
+            )
+            attractiveness = min(5.0, max(0.0, float(attractiveness))) / 5
+            result[node_id] = round(
+                min(
+                    1.0,
+                    0.35 * (node.vulnerability_score / 10)
+                    + 0.35 * (node.exposure / 5)
+                    + 0.20 * attractiveness
+                    + 0.10 * (node_id in externally_reachable),
+                ),
+                3,
+            )
+        return result
+
+    def attack_importance_scores(self) -> dict[str, float]:
+        """Return the attack-likelihood score on a dashboard-friendly 0-100 scale."""
+
+        return {
+            node_id: round(score * 100, 1)
+            for node_id, score in self.attack_likelihood_scores().items()
+        }
+
+    def compromise_evidence_scores(self) -> dict[str, float]:
+        """Expose legacy direct evidence separately from attack attractiveness."""
+
+        return {
+            node_id: round(float(node.compromise_confidence), 3)
+            for node_id, node in self.assets.items()
+        }
+
     def attack_graph(self, minimum_probability: float = 0.05) -> nx.DiGraph:
         graph = nx.DiGraph()
-        graph.add_nodes_from(self.graph.nodes)
-        for edge in self.relationships:
-            if (
-                edge.relationship in ATTACK_RELATIONSHIPS
-                and edge.attack_probability >= minimum_probability
-            ):
-                existing = graph.get_edge_data(edge.source, edge.target)
-                if (
-                    existing is None
-                    or edge.attack_probability > existing["relationship"].attack_probability
-                ):
-                    graph.add_edge(edge.source, edge.target, relationship=edge)
+        graph.add_nodes_from(self._attack_graph.nodes)
+        for source, target, data in self._attack_graph.edges(data=True):
+            edge: Relationship = data["relationship"]
+            if edge.attack_probability >= minimum_probability:
+                graph.add_edge(source, target, relationship=edge)
         return graph
 
     def reachable_from_external(self) -> set[str]:
@@ -176,20 +353,9 @@ class ContainmentGraph:
         return reachable
 
     def likelihood_scores(self) -> dict[str, float]:
-        externally_reachable = self.reachable_from_external()
-        return {
-            node_id: round(
-                min(
-                    1.0,
-                    0.40 * (node.vulnerability_score / 10)
-                    + 0.25 * (node.exposure / 5)
-                    + 0.25 * node.compromise_confidence
-                    + 0.10 * (node_id in externally_reachable),
-                ),
-                3,
-            )
-            for node_id, node in self.assets.items()
-        }
+        """Compatibility alias for the uncalibrated attack-likelihood score."""
+
+        return self.attack_likelihood_scores()
 
     def risk_scores(self) -> dict[str, float]:
         importance = self.importance_scores()
@@ -198,6 +364,143 @@ class ContainmentGraph:
             node_id: round(importance[node_id] * likelihood[node_id], 1)
             for node_id in self.assets
         }
+
+    @staticmethod
+    def _control_probability(value: Any) -> float | None:
+        """Extract a calibrated control probability without using a raw score."""
+
+        if value is None:
+            return None
+        if isinstance(value, (int, float)):
+            probability = float(value)
+        elif isinstance(value, Mapping):
+            probability = value.get("posterior_mean")
+            if probability is None:
+                probability = value.get("control_probability", value.get("probability"))
+            if probability is None and str(value.get("control_state", "")).lower() in {
+                "confirmed_compromised",
+                "controlstate.confirmed_compromised",
+            }:
+                probability = 1.0
+        else:
+            probability = getattr(value, "posterior_mean", None)
+            if probability is None:
+                probability = getattr(value, "control_probability", None)
+            state = str(getattr(value, "control_state", "")).lower()
+            if probability is None and state in {
+                "confirmed_compromised",
+                "controlstate.confirmed_compromised",
+            }:
+                probability = 1.0
+        if probability is None:
+            return None
+        probability = float(probability)
+        if not 0 <= probability <= 1:
+            raise ValueError("control belief probability must be between 0 and 1")
+        return probability
+
+    def expected_asset_loss(
+        self,
+        control_beliefs: Mapping[str, Any],
+        impacts: Mapping[str, float] | None = None,
+    ) -> float:
+        """Return ``sum(P(entity controlled) * impact(entity))`` exactly once.
+
+        The input is keyed by entity so overlapping attack paths cannot count an
+        asset twice.  Beliefs without a calibrated posterior are omitted instead
+        of silently treating a raw risk/belief score as a probability.
+        Attacker-knowledge and data-exposure loss are intentionally outside this
+        calculation and can be reported as separate components by callers.
+        """
+
+        impact_by_entity = (
+            self.business_impact_scores() if impacts is None else impacts
+        )
+        total = 0.0
+        for node_id, belief in control_beliefs.items():
+            if node_id not in self.assets:
+                raise KeyError(f"Unknown controlled entity: {node_id}")
+            probability = self._control_probability(belief)
+            if probability is None:
+                continue
+            total += probability * float(impact_by_entity.get(node_id, 0.0))
+        return round(total, 4)
+
+    def snapshot_timestamp(self, snapshot_at: datetime | str | None = None) -> datetime | None:
+        """Resolve a timezone-aware graph snapshot timestamp when one is known."""
+
+        value: datetime | str | None = snapshot_at
+        if value is None:
+            for key in (
+                "graph_snapshot_at",
+                "snapshot_at",
+                "captured_at",
+                "updated_at",
+            ):
+                if self.metadata.get(key) is not None:
+                    value = self.metadata[key]
+                    break
+        if value is None:
+            return None
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("graph snapshot timestamp must be timezone-aware")
+        return value.astimezone(timezone.utc)
+
+    def snapshot_age_seconds(
+        self,
+        *,
+        now: datetime | None = None,
+        snapshot_at: datetime | str | None = None,
+    ) -> float | None:
+        """Return snapshot age, or ``None`` when provenance is unavailable."""
+
+        timestamp = self.snapshot_timestamp(snapshot_at)
+        if timestamp is None:
+            return None
+        reference = now or datetime.now(timezone.utc)
+        if reference.tzinfo is None or reference.utcoffset() is None:
+            raise ValueError("current timestamp must be timezone-aware")
+        return max(0.0, (reference.astimezone(timezone.utc) - timestamp).total_seconds())
+
+    def is_snapshot_stale(
+        self,
+        max_age_seconds: float = 3600,
+        *,
+        now: datetime | None = None,
+        snapshot_at: datetime | str | None = None,
+    ) -> bool:
+        """Fail closed: a missing timestamp is stale for high-confidence use."""
+
+        if max_age_seconds < 0:
+            raise ValueError("max_age_seconds must be non-negative")
+        age = self.snapshot_age_seconds(now=now, snapshot_at=snapshot_at)
+        return age is None or age > max_age_seconds
+
+    def require_fresh_snapshot(
+        self,
+        max_age_seconds: float = 3600,
+        *,
+        now: datetime | None = None,
+        snapshot_at: datetime | str | None = None,
+    ) -> None:
+        """Refuse high-confidence decisions made from stale topology."""
+
+        age = self.snapshot_age_seconds(now=now, snapshot_at=snapshot_at)
+        if age is None:
+            raise StaleGraphSnapshotError(
+                "infrastructure graph snapshot time is missing; refresh before a "
+                "high-confidence decision"
+            )
+        if age > max_age_seconds:
+            raise StaleGraphSnapshotError(
+                f"infrastructure graph snapshot is stale ({age:.0f}s old; "
+                f"maximum {max_age_seconds:.0f}s)"
+            )
+
+    # More natural spelling for policy code.
+    assert_fresh_snapshot = require_fresh_snapshot
 
     def incident_paths(
         self,
@@ -241,7 +544,252 @@ class ContainmentGraph:
             "importance_at_risk": round(sum(importance[node_id] for node_id in reachable), 1),
         }
 
-    def containment_actions(self, compromised_id: str, limit: int = 5) -> list[dict[str, Any]]:
+    @staticmethod
+    def _normalise_kind(kind: str) -> str:
+        return kind.strip().lower().replace("-", "_").replace(" ", "_")
+
+    def _is_critical_service(self, node_id: str) -> bool:
+        node = self.assets[node_id]
+        kind = self._normalise_kind(node.kind)
+        name_and_id = f"{node.id} {node.name}".lower().replace("-", "_")
+        explicit = node.metadata.get("critical_shared_service")
+        if explicit is not None:
+            return bool(explicit)
+        return (
+            kind in CRITICAL_SERVICE_KINDS
+            or "control_plane" in kind
+            or "control_plane" in name_and_id
+            or "identity_provider" in name_and_id
+            or "dns" in name_and_id
+            or "logging" in name_and_id
+        )
+
+    @staticmethod
+    def _action_type(relationship: Relationship) -> str:
+        description = relationship.description.lower()
+        if "session" in description:
+            return "revoke_session"
+        if "token" in description:
+            return "revoke_token"
+        if any(word in description for word in ("credential", "role", "service account")):
+            return "restrict_credential"
+        if "pause" in description:
+            return "pause_integration"
+        return "block_connection"
+
+    def _containment_candidates(
+        self, paths: list[list[str]]
+    ) -> list[dict[str, Any]]:
+        """Build edge-scoped actions with their exact path-coverage sets."""
+        edge_usage: dict[tuple[str, str], set[int]] = {}
+        for index, path in enumerate(paths):
+            for source, target in zip(path, path[1:]):
+                edge_usage.setdefault((source, target), set()).add(index)
+        impacts = self.business_impact_scores()
+        attack_graph = self.attack_graph()
+        actions: list[dict[str, Any]] = []
+        for (source, target), path_indexes in edge_usage.items():
+            relationship: Relationship = attack_graph[source][target]["relationship"]
+            if not relationship.blockable:
+                continue
+            protected_targets = {
+                paths[index][-1] for index in path_indexes
+            }
+            protected_impact = sum(impacts[node_id] for node_id in protected_targets)
+            coverage = len(path_indexes) / len(paths)
+            action_type = self._action_type(relationship)
+            target_is_critical = self._is_critical_service(target)
+            # Edge-scoped token/session/credential controls remain eligible even
+            # when their provider is critical.  A global node shutdown/isolation
+            # is never generated by this engine and is explicitly denied here if
+            # a future candidate introduces it.
+            scoped_identity_control = action_type in {
+                "restrict_credential",
+                "revoke_session",
+                "revoke_token",
+            }
+            automatic_allowed = not (
+                target_is_critical and not scoped_identity_control
+            )
+            value = (coverage * protected_impact) / relationship.disruption_cost
+            actions.append(
+                {
+                    "action": f"Block {source} -> {target}",
+                    "action_type": action_type,
+                    "scope": "edge",
+                    "source": source,
+                    "target": target,
+                    "relationship": relationship.relationship,
+                    "protocol": relationship.protocol,
+                    "paths_blocked": len(path_indexes),
+                    "total_paths": len(paths),
+                    "coverage_percent": round(coverage * 100, 1),
+                    "disruption_cost": relationship.disruption_cost,
+                    "score": round(value, 2),
+                    "reason": relationship.description
+                    or "Interrupts a modeled attack path",
+                    "target_is_critical_service": target_is_critical,
+                    "automatic_allowed": automatic_allowed,
+                    "requires_human_approval": True,
+                    "_path_indexes": path_indexes,
+                }
+            )
+        return actions
+
+    @staticmethod
+    def _public_action(action: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in action.items() if not key.startswith("_")}
+
+    def path_coverage_actions(
+        self,
+        compromised_id: str,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Select nonredundant, edge-scoped actions by marginal path coverage.
+
+        This compatibility API still returns individual actions.  Unlike an
+        independent edge ranking, each selected action must block at least one
+        path not already covered by an earlier action.
+        """
+
+        if limit <= 0:
+            return []
+        paths = self.incident_paths(compromised_id)
+        if not paths:
+            return []
+        remaining = self._containment_candidates(paths)
+        uncovered = set(range(len(paths)))
+        selected: list[dict[str, Any]] = []
+        while remaining and uncovered and len(selected) < limit:
+            ranked: list[tuple[float, float, str, dict[str, Any], set[int]]] = []
+            for action in remaining:
+                marginal = set(action["_path_indexes"]) & uncovered
+                if not marginal:
+                    continue
+                marginal_score = len(marginal) / float(action["disruption_cost"])
+                ranked.append(
+                    (
+                        marginal_score,
+                        float(action["score"]),
+                        str(action["action"]),
+                        action,
+                        marginal,
+                    )
+                )
+            if not ranked:
+                break
+            _, _, _, choice, marginal = max(
+                ranked, key=lambda item: (item[0], item[1], item[2])
+            )
+            public = self._public_action(choice)
+            public["marginal_paths_blocked"] = len(marginal)
+            selected.append(public)
+            uncovered -= marginal
+            remaining.remove(choice)
+        return selected
+
+    def containment_action_bundle(
+        self,
+        compromised_ids: str | Iterable[str],
+        *,
+        max_actions: int = 3,
+        operational_budget: float = 1.5,
+        allow_critical_service_actions: bool = False,
+        require_fresh_snapshot: bool = False,
+        snapshot_max_age_seconds: float = 3600,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return the best nonredundant edge-action bundle within constraints.
+
+        Coverage is unioned before scoring, so overlapping paths and duplicate
+        protected assets are not counted twice.  At most three actions are
+        permitted.  Global critical-service actions are excluded; the only
+        critical-target actions eligible by default are scoped credential,
+        token, or session controls.
+        """
+
+        if require_fresh_snapshot:
+            self.require_fresh_snapshot(snapshot_max_age_seconds, now=now)
+        if max_actions < 1:
+            return []
+        if operational_budget < 0:
+            raise ValueError("operational_budget must be non-negative")
+        max_actions = min(max_actions, 3)
+        origins = (
+            [compromised_ids]
+            if isinstance(compromised_ids, str)
+            else list(compromised_ids)
+        )
+        paths: list[list[str]] = []
+        seen_paths: set[tuple[str, ...]] = set()
+        for origin in origins:
+            for path in self.incident_paths(origin):
+                key = tuple(path)
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    paths.append(path)
+        if not paths:
+            return []
+
+        candidates = self._containment_candidates(paths)
+        if not allow_critical_service_actions:
+            candidates = [
+                action for action in candidates if action["automatic_allowed"]
+            ]
+        if not candidates:
+            return []
+
+        impacts = self.business_impact_scores()
+        best: tuple[
+            tuple[float, int, float, int, tuple[str, ...]],
+            tuple[dict[str, Any], ...],
+        ] | None = None
+        for size in range(1, min(max_actions, len(candidates)) + 1):
+            for bundle in combinations(candidates, size):
+                cost = sum(float(action["disruption_cost"]) for action in bundle)
+                if cost > operational_budget:
+                    continue
+                # Every action must uniquely cover something; serial cuts of the
+                # exact same paths are operationally redundant.
+                if size > 1 and any(
+                    not (
+                        set(action["_path_indexes"])
+                        - set().union(
+                            *(
+                                set(other["_path_indexes"])
+                                for other in bundle
+                                if other is not action
+                            )
+                        )
+                    )
+                    for action in bundle
+                ):
+                    continue
+                covered = set().union(
+                    *(set(action["_path_indexes"]) for action in bundle)
+                )
+                protected_targets = {paths[index][-1] for index in covered}
+                protected = sum(impacts[target] for target in protected_targets)
+                names = tuple(sorted(str(action["action"]) for action in bundle))
+                rank = (protected, len(covered), -cost, -size, names)
+                if best is None or rank > best[0]:
+                    best = (rank, bundle)
+
+        if best is None:
+            return []
+        chosen = sorted(
+            best[1], key=lambda action: (-float(action["score"]), action["action"])
+        )
+        return [self._public_action(action) for action in chosen]
+
+    # Plural spelling retained as a convenience for orchestration callers.
+    containment_bundle = containment_action_bundle
+
+    def containment_actions(
+        self,
+        compromised_id: str,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
         """Compatibility wrapper around the unified joint containment planner."""
         from .containment_planner import ContainmentPlanner
 
@@ -262,7 +810,10 @@ class ContainmentGraph:
         for row in rows:
             row["coverage_percent"] = round(plan.containment_coverage * 100, 1)
             row["risk_reduction_percent"] = round(plan.risk_reduction_percent, 1)
-            row["score"] = round(plan.risk_reduction / max(plan.operational_impact, 1e-9), 2)
+            row["score"] = round(
+                plan.risk_reduction / max(plan.operational_impact, 1e-9),
+                2,
+            )
             row["disruption_cost"] = row.pop("operational_impact")
         return rows[:limit]
 
@@ -273,8 +824,10 @@ class ContainmentGraph:
         return ContainmentPlanner(self).analyze(detected_id, **options)
 
     def node_rows(self) -> list[dict[str, Any]]:
-        importance = self.importance_scores()
-        likelihood = self.likelihood_scores()
+        business_impact = self.business_impact_scores()
+        attack_likelihood = self.attack_likelihood_scores()
+        attack_importance = self.attack_importance_scores()
+        compromise_evidence = self.compromise_evidence_scores()
         risk = self.risk_scores()
         return [
             {
@@ -284,8 +837,15 @@ class ContainmentGraph:
                 "business_function": node.business_function,
                 "provider": node.provider,
                 "status": node.status,
-                "importance": importance[node.id],
-                "likelihood": likelihood[node.id],
+                # The dashboard's plain-language "importance" follows the
+                # product definition: how likely/attractive the area is to
+                # attack.  Business loss remains separately named.
+                "importance": attack_importance[node.id],
+                "business_impact": business_impact[node.id],
+                "attack_likelihood": attack_likelihood[node.id],
+                "attack_importance": attack_importance[node.id],
+                "compromise_evidence": compromise_evidence[node.id],
+                "likelihood": attack_likelihood[node.id],
                 "risk": risk[node.id],
                 "crown_jewel": node.crown_jewel,
             }

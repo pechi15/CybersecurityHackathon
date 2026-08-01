@@ -611,21 +611,45 @@ def render_network(
     render_html(network.generate_html(), height=720, scrolling=False)
 
 
-def triage_runtime(engine: ContainmentGraph, selected: str) -> tuple[TriageAgent, str]:
-    """Return one isolated simulation runtime per scenario and selected origin."""
+def triage_runtime(
+    engine: ContainmentGraph,
+    selected: str,
+    belief: IncidentBelief,
+    plan: ContainmentPlan,
+    revision: str = "",
+) -> tuple[TriageAgent, str]:
+    """Return an isolated triage runtime pinned to one modeled containment state."""
     scenario_id = str(engine.metadata.get("id", "scenario"))
-    key = f"triage-runtime:{scenario_id}:{selected}"
+    context = json.dumps(
+        {
+            "graph": engine.to_dict(),
+            "detected": selected,
+            "revision": revision,
+            "actions": [item.to_dict() for item in plan.actions],
+            "loss": plan.expected_loss_after,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    context_hash = hashlib.sha256(context.encode("utf-8")).hexdigest()[:12]
+    key = f"triage-runtime:{scenario_id}:{selected}:{context_hash}"
     if key not in st.session_state:
-        incident_id = f"incident-{scenario_id}-{selected}"
-        incident = incident_from_graph(engine, incident_id=incident_id)
-        incident.compromised_node = selected
+        incident_id = f"incident-{scenario_id}-{selected}-{context_hash}"
+        incident = incident_from_graph(
+            engine,
+            incident_id=incident_id,
+            detected_entity=selected,
+            containment_belief=belief,
+            containment_plan=plan,
+            graph_revision=revision or context_hash,
+        )
         store = InMemoryCaseStore()
         store.add(incident)
         st.session_state[key] = TriageAgent(
             store,
             executor=SimulationResponseExecutor(),
         )
-    return st.session_state[key], f"incident-{scenario_id}-{selected}"
+    return st.session_state[key], f"incident-{scenario_id}-{selected}-{context_hash}"
 
 
 st.set_page_config(
@@ -1081,7 +1105,13 @@ with triage_tab:
         "Deterministic simulation only. Evidence and containment gates apply before assessment; "
         "every response requires analyst approval and no external system is changed."
     )
-    triage_agent, triage_incident_id = triage_runtime(engine, detected)
+    triage_agent, triage_incident_id = triage_runtime(
+        engine,
+        detected,
+        belief,
+        plan,
+        dataset.revision,
+    )
     triage_incident = triage_agent.store.get(triage_incident_id)
     status_columns = st.columns(4)
     status_columns[0].metric("Phase", triage_incident.phase.value.replace("_", " ").title())
@@ -1107,7 +1137,17 @@ with triage_tab:
         disabled=not triage_incident.evidence_preserved or triage_incident.containment_verified,
         key=f"containment:{triage_incident_id}",
     ):
-        triage_agent.verify_containment(triage_incident_id, verified=True)
+        triage_agent.verify_containment(
+            triage_incident_id,
+            verified=True,
+            verification_evidence=(
+                (
+                    "planner:strict-containment"
+                    if plan.strict_containment
+                    else "simulation:analyst-containment-attestation"
+                ),
+            ),
+        )
         st.rerun()
     replay_events = list((engine.metadata.get("triage") or {}).get("observations", ()))
     if workflow_columns[2].button(
@@ -1136,8 +1176,9 @@ with triage_tab:
     if assessment:
         st.markdown("##### Attacker-knowledge belief")
         st.caption(
-            f"Posterior expected loss: {assessment.expected_loss:.2f}. Probabilities combine "
-            "reachable attack paths and sensor evidence with a noisy-OR model."
+            f"Posterior expected loss: {assessment.expected_loss:.2f}. Entity-control beliefs "
+            "start from the containment posterior and update with correlated sensor evidence; "
+            "knowledge exposures combine with noisy-OR."
         )
         st.dataframe(
             [
@@ -1309,7 +1350,10 @@ with supabase_tab:
             help="Stores hashes, evidence pointers, beliefs, proposals, and audit events; never raw evidence.",
         ):
             try:
-                result = SupabaseTriageStore(store.client).save_case(triage_incident)
+                result = SupabaseTriageStore(
+                    store.client,
+                    store.workspace_id,
+                ).save_case(triage_incident)
                 st.success(
                     f"Stored triage case {result['incident_id']} with "
                     f"{result['observations']} observation(s) and "

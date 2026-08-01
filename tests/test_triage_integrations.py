@@ -71,7 +71,18 @@ def test_all_enriched_scenarios_surface_ground_truth_knowledge() -> None:
             for item in incident.latest_assessment.beliefs
         }
         ground_truth = graph.metadata["triage"]["ground_truth"]["learned_items"]
-        assert all(beliefs[item_id] >= 0.8 for item_id in ground_truth), path.name
+        other_probabilities = [
+            probability
+            for item_id, probability in beliefs.items()
+            if item_id not in ground_truth
+        ]
+        # Calibrated evidence fusion should rank every planted learned item above
+        # all non-ground-truth items without manufacturing >= 0.8 certainty.
+        assert min(beliefs[item_id] for item_id in ground_truth) >= 0.5, path.name
+        assert min(beliefs[item_id] for item_id in ground_truth) > max(
+            other_probabilities,
+            default=0.0,
+        ), path.name
         assert incident.integrity_findings
         assert incident.proposals
 
@@ -81,34 +92,38 @@ def test_supabase_store_writes_only_redacted_control_plane_rows() -> None:
         ROOT / "data" / "scenarios" / "supply_chain_compromise.json"
     )
     client = RecordingClient()
-    result = SupabaseTriageStore(client).save_case(incident)
+    workspace_id = "00000000-0000-0000-0000-000000000001"
+    result = SupabaseTriageStore(client, workspace_id).save_case(incident)
+    assert result["workspace_id"] == workspace_id
     assert result["observations"] == 3
     tables = {table for table, _payload, _kwargs in client.calls}
     assert {
-        "incidents",
-        "observations",
-        "knowledge_items",
-        "belief_snapshots",
-        "action_proposals",
-        "action_events",
+        "triage_cases",
+        "triage_observations",
+        "triage_knowledge_items",
+        "triage_belief_snapshots",
+        "triage_action_proposals",
+        "triage_action_events",
     } <= tables
+    for _table, payload, _kwargs in client.calls:
+        rows = payload if isinstance(payload, list) else [payload]
+        assert all(row["workspace_id"] == workspace_id for row in rows)
     serialized = repr(client.calls).lower()
     assert "access_token" not in serialized
     assert "password" not in serialized
 
 
-def test_azure_executor_is_disabled_and_allowlisted_by_default() -> None:
+def test_optional_azure_executor_is_disabled_and_allowlisted_by_default() -> None:
     _graph, incident, _agent = ready_replay(
         ROOT / "data" / "scenarios" / "ransomware_branch_office.json"
     )
-    proposal = next(
-        item
-        for item in incident.proposals.values()
-        if item.action_type in AzureManagedIdentityExecutor.ALLOWLIST
-    )
+    # Azure is not part of the active deployment. Exercise its optional adapter
+    # with a synthetic allowlisted action instead of constraining triage ranking.
+    proposal = next(item for item in incident.proposals.values() if item.reversible)
     approved = proposal.__class__(
         **{
             **proposal.__dict__,
+            "action_type": "revoke_session",
             "status": ProposalStatus.APPROVED,
             "approved_by": "analyst@example.com",
         }
@@ -151,14 +166,14 @@ def test_vendor_source_requires_hash_instead_of_storing_raw_event() -> None:
 def test_supabase_schema_contains_rls_queue_and_append_only_audit() -> None:
     schema = (ROOT / "supabase" / "schema.sql").read_text(encoding="utf-8").lower()
     for table in (
-        "incidents",
-        "observations",
-        "knowledge_items",
-        "belief_snapshots",
-        "action_proposals",
-        "action_events",
+        "triage_cases",
+        "triage_observations",
+        "triage_knowledge_items",
+        "triage_belief_snapshots",
+        "triage_action_proposals",
+        "triage_action_events",
     ):
         assert f"create table if not exists public.{table}" in schema
         assert f"alter table public.{table} enable row level security" in schema
-    assert "action_events is append-only" in schema
+    assert "triage_action_events is append-only" in schema
     assert "pgmq.create('triage_jobs')" in schema
