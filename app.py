@@ -274,7 +274,7 @@ def apply_styles() -> None:
             box-shadow: none;
         }
         .cg-eyebrow {
-            color: #036991;
+            color: var(--cg-brand);
             font-size: 0.76rem;
             font-weight: 750;
             letter-spacing: 0.12em;
@@ -326,15 +326,110 @@ def apply_styles() -> None:
             vertical-align: 0.08rem;
         }
         .cg-pill-featured {
-            color: #0f766e;
+            color: #f1d995;
             font-weight: 750;
             letter-spacing: 0.04em;
             text-transform: uppercase;
         }
         .cg-pill + .cg-pill::before {
-            content: "·";
-            margin-right: 0.7rem;
-            color: #94a3b8;
+            content: none;
+        }
+        .olympus-system {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 0.8rem;
+            margin: 0 0 1rem;
+        }
+        .olympus-role {
+            min-height: 138px;
+            padding: 1rem 1.05rem;
+            border: 1px solid #dbe3ef;
+            border-radius: 10px;
+            background: #ffffff;
+            box-shadow: 0 8px 24px rgba(28, 43, 68, 0.06);
+        }
+        .olympus-role.realm {
+            border-top: 3px solid #d3b15e;
+        }
+        .olympus-role.themis {
+            border-top: 3px solid #2b7a8b;
+        }
+        .olympus-role.athena {
+            border-top: 3px solid #375a9e;
+        }
+        .olympus-role-tag {
+            color: #65758b;
+            font-size: 0.68rem;
+            font-weight: 800;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+        }
+        .olympus-role h3 {
+            margin: 0.32rem 0 0.35rem;
+            color: #172033;
+            font-size: 1.05rem;
+        }
+        .olympus-role p {
+            margin: 0;
+            color: #5c6c82;
+            font-size: 0.86rem;
+            line-height: 1.45;
+        }
+        .olympus-role strong {
+            color: #223a63;
+        }
+        .olympus-flow {
+            margin: 0 0 1.25rem;
+            padding: 0.68rem 1rem;
+            border: 1px solid #dbe3ef;
+            border-radius: 8px;
+            background: #f8fafc;
+            color: #526278;
+            font-size: 0.82rem;
+            text-align: center;
+            letter-spacing: 0.015em;
+        }
+        .olympus-flow b {
+            color: #243b63;
+        }
+        .agent-console {
+            display: grid;
+            grid-template-columns: 1.25fr 1fr;
+            gap: 0.8rem;
+            margin: 0.4rem 0 1rem;
+        }
+        .agent-panel {
+            padding: 0.95rem 1.05rem;
+            border-radius: 9px;
+            border: 1px solid #dbe3ef;
+            background: #ffffff;
+        }
+        .agent-panel.themis {
+            border-left: 4px solid #2b7a8b;
+            background: linear-gradient(135deg, #f4fbfc, #ffffff);
+        }
+        .agent-panel.athena {
+            border-left: 4px solid #375a9e;
+            background: linear-gradient(135deg, #f5f7fd, #ffffff);
+        }
+        .agent-panel span {
+            color: #68788d;
+            font-size: 0.7rem;
+            font-weight: 800;
+            letter-spacing: 0.1em;
+            text-transform: uppercase;
+        }
+        .agent-panel strong {
+            display: block;
+            margin: 0.25rem 0;
+            color: #172033;
+            font-size: 1rem;
+        }
+        .agent-panel p {
+            margin: 0;
+            color: #5d6c80;
+            font-size: 0.82rem;
+        }
         }
         .cg-recommendation {
             margin: 1rem 0 1.2rem;
@@ -451,6 +546,7 @@ def apply_styles() -> None:
             .cg-stat { border-bottom: 1px solid var(--cg-border); }
             .cg-stat:nth-child(2n) { border-right: 0; }
             .cg-stat:last-child { border-bottom: 0; }
+            .olympus-system, .agent-console { grid-template-columns: 1fr; }
         }
         @media (max-width: 620px) {
             .block-container { padding-left: 0.85rem; padding-right: 0.85rem; }
@@ -1484,8 +1580,8 @@ def triage_runtime(
 
 
 st.set_page_config(
-    page_title="Containment Graph",
-    page_icon="🛡️",
+    page_title="Project Olympus",
+    page_icon="🏛️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -1494,9 +1590,9 @@ apply_styles()
 st.sidebar.markdown(
     """
     <div class="cg-sidebar-brand">
-      <span>Incident workspace</span>
-      <strong>Analysis setup</strong>
-      <p>Configure the evidence and response constraints for this decision.</p>
+      <span>Incident command</span>
+      <strong>Project Olympus</strong>
+      <p>Configure the signal, model constraints, and defensive posture.</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -1607,8 +1703,8 @@ st.sidebar.divider()
 st.sidebar.markdown(
     """
     <div class="cg-assurance">
-      <strong>Human-controlled response</strong>
-      <span>Decision support only. No network action is executed automatically, and every proposed control requires approval.</span>
+      <strong>Olympus safety charter</strong>
+      <span>Themis advises. Athena simulates. No network action is executed automatically, and every proposed control requires human approval.</span>
     </div>
     """,
     unsafe_allow_html=True,
@@ -1668,14 +1764,28 @@ showcase_pill = (
     else ""
 )
 crown_jewel_count = sum(node.crown_jewel for node in engine.assets.values())
+themis_priority = (
+    "High"
+    if plan.risk_reduction_percent >= 30
+    else "Elevated"
+    if plan.risk_reduction_percent >= 10
+    else "Guarded"
+)
+athena_order_text = (
+    f"{len(plan.actions)} bounded protection order"
+    f"{'s' if len(plan.actions) != 1 else ''}"
+    if plan.actions
+    else "Monitor without disruption"
+)
 
 st.markdown(
     f"""
     <div class="cg-hero">
       <div>
-        <div class="cg-eyebrow">Incident response decision support</div>
-        <h1>Containment Graph</h1>
-        <p>{escape(dataset.description or 'Model probable attacker movement and choose an impact-aware response.')}</p>
+        <div class="cg-eyebrow">Project Olympus · Incident command</div>
+        <h1>The Realm Security Control Plane</h1>
+        <p>Olympus maintains the shared operating picture. Themis weighs evidence and
+        issues an impartial verdict; Athena stages the human-approved defense.</p>
       </div>
       <div class="cg-pills">
         <span class="cg-pill cg-pill-status">Analysis ready</span>
@@ -1685,6 +1795,38 @@ st.markdown(
         <span class="cg-pill">{len(engine.assets)} assets / {len(engine.relationships)} links</span>
         <span class="cg-pill">{crown_jewel_count} crown jewels</span>
       </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+st.markdown(
+    f"""
+    <div class="olympus-system">
+      <section class="olympus-role realm">
+        <div class="olympus-role-tag">The Realm · Control plane</div>
+        <h3>Project Olympus</h3>
+        <p><strong>{len(engine.assets)} assets · {len(engine.relationships)} directed links</strong><br>
+        Maintains the incident picture, system integrity, evidence gates, and human authority.</p>
+      </section>
+      <section class="olympus-role themis">
+        <div class="olympus-role-tag">The Judge · Triage agent</div>
+        <h3>Themis</h3>
+        <p><strong>{themis_priority} modeled priority</strong><br>
+        Weighs telemetry against the Bayesian belief and ranks threats. Signals are
+        decision-support scores, not execution probabilities.</p>
+      </section>
+      <section class="olympus-role athena">
+        <div class="olympus-role-tag">The General · Protection agent</div>
+        <h3>Athena</h3>
+        <p><strong>{escape(athena_order_text)}</strong><br>
+        Converts Themis's verdict into reversible containment plans. Execution remains
+        simulation-only until an authenticated human approves.</p>
+      </section>
+    </div>
+    <div class="olympus-flow">
+      Telemetry → <b>Themis weighs evidence</b> → Human approval gate →
+      <b>Athena stages containment</b> → Verification → Monitoring
     </div>
     """,
     unsafe_allow_html=True,
@@ -1754,13 +1896,13 @@ else:
     model_tab,
 ) = st.tabs(
     [
-        "Network",
-        "Response plan",
-        "Attacker belief",
+        "Realm map",
+        "Athena · Protection",
+        "Themis · Belief",
         "Attack paths",
         "Assets",
         "Scenario",
-        "Post-containment triage",
+        "Themis · Triage",
         "Supabase",
         "Decision model",
     ]
@@ -1965,9 +2107,9 @@ with graph_tab:
         )
 
 with plan_tab:
-    st.markdown("### Recommended response plan")
+    st.markdown("### Athena · Recommended protection plan")
     st.caption(
-        f"Posture: {posture}. Actions are ordered for review, not automatic execution."
+        f"Posture: {posture}. Athena stages these orders for review; no action executes automatically."
     )
     if plan.actions:
         for index, action in enumerate(plan.actions, start=1):
@@ -2167,10 +2309,10 @@ with dataset_tab:
         )
 
 with triage_tab:
-    st.markdown("#### Deny · deceive · devalue · recover")
+    st.markdown("### Themis · Triage Agent")
     st.caption(
-        "Deterministic simulation only. Evidence and containment gates apply before assessment; "
-        "every response requires analyst approval and no external system is changed."
+        "Themis applies the impartial sequence: preserve, verify, weigh, and judge. "
+        "Athena receives only evidence-linked proposals after every safety gate passes."
     )
     triage_agent, triage_incident_id = triage_runtime(
         engine,
@@ -2180,6 +2322,32 @@ with triage_tab:
         dataset.revision,
     )
     triage_incident = triage_agent.store.get(triage_incident_id)
+    themis_phase = triage_incident.phase.value.replace("_", " ").title()
+    athena_handoff = (
+        f"{len(triage_incident.proposals)} protection order"
+        f"{'s' if len(triage_incident.proposals) != 1 else ''} awaiting review"
+        if triage_incident.proposals
+        else "Blocked until Themis completes the verdict"
+    )
+    st.markdown(
+        f"""
+        <div class="agent-console">
+          <section class="agent-panel themis">
+            <span>Themis · Current verdict</span>
+            <strong>{escape(themis_phase)}</strong>
+            <p>Evidence preserved: {'yes' if triage_incident.evidence_preserved else 'no'}
+            · Containment verified: {'yes' if triage_incident.containment_verified else 'no'}
+            · {len(triage_incident.observations)} redacted signals weighed</p>
+          </section>
+          <section class="agent-panel athena">
+            <span>Athena · Protection handoff</span>
+            <strong>{escape(athena_handoff)}</strong>
+            <p>Reversible simulation only. Human approval and post-action verification are mandatory.</p>
+          </section>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
     status_columns = st.columns(4)
     status_columns[0].metric("Phase", triage_incident.phase.value.replace("_", " ").title())
     status_columns[1].metric("Evidence preserved", "Yes" if triage_incident.evidence_preserved else "No")
@@ -2306,7 +2474,11 @@ with triage_tab:
                 st.success("No modeled integrity difference in this replay.")
 
     if triage_incident.proposals:
-        st.markdown("##### Ranked response proposals")
+        st.markdown("#### Athena · Ranked protection orders")
+        st.caption(
+            "Themis ranked these evidence-linked responses. Athena may dry-run them now, "
+            "but execution remains disabled until a human approves."
+        )
         st.dataframe(
             [
                 {
@@ -2655,7 +2827,7 @@ Each connected component of the undirected projection of $(V_{avail},E_{avail})$
 
 st.divider()
 st.markdown(
-    "<div class='cg-footnote'>Containment Graph · Directed Bayesian attack inference · "
-    "No network action is executed automatically.</div>",
+    "<div class='cg-footnote'>Project Olympus · Themis triage · Athena protection · "
+    "Directed Bayesian decision support · No network action is executed automatically.</div>",
     unsafe_allow_html=True,
 )
