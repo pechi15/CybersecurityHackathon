@@ -10,7 +10,9 @@ ROOT = Path(__file__).parents[1]
 
 @pytest.fixture(scope="module")
 def planner() -> ContainmentPlanner:
-    graph = ContainmentGraph.from_json(ROOT / "data" / "sample_topology.json")
+    graph = ContainmentGraph.from_json(
+        ROOT / "data" / "scenarios" / "supply_chain_compromise.json"
+    )
     return ContainmentPlanner(graph)
 
 
@@ -33,45 +35,45 @@ def test_choice_success_and_transition_probabilities_stay_separate(
         )
     assert all(total == pytest.approx(1.0) for total in choice_totals.values())
     assert all(0 <= total <= 1 for total in transition_totals.values())
-    assert transitions[("dev-workstation", "source-control")].success_probability == 0.72
+    assert transitions[("oss-package", "source-repo")].success_probability == 0.88
 
 
 def test_cut_edges_are_removed_before_attacker_softmax(
     planner: ContainmentPlanner,
 ) -> None:
-    visited = frozenset({"dev-workstation"})
-    before = planner.attacker_choices("dev-workstation", visited)
+    visited = frozenset({"oss-package"})
+    before = planner.attacker_choices("oss-package", visited)
     after = planner.attacker_choices(
-        "dev-workstation",
+        "oss-package",
         visited,
-        cut_edges=frozenset({("dev-workstation", "source-control")}),
+        cut_edges=frozenset({("oss-package", "source-repo")}),
     )
     assert before == {
-        "source-control": pytest.approx(0.5),
-        "vpn-gateway": pytest.approx(0.5),
+        "developer": pytest.approx(0.5),
+        "source-repo": pytest.approx(0.5),
     }
-    assert after == {"vpn-gateway": 1.0}
+    assert after == {"developer": 1.0}
 
 
 def test_alert_can_have_earlier_entry_and_delayed_current_location(
     planner: ContainmentPlanner,
 ) -> None:
     belief = planner.infer_incident(
-        "source-control",
+        "source-repo",
         max_history=4,
         max_detection_delay=1,
     )
-    assert belief.entry_probability["dev-workstation"] > 0
-    assert belief.entry_probability["source-control"] > 0
+    assert belief.entry_probability["developer"] > 0
+    assert belief.entry_probability["source-repo"] > 0
     assert belief.location_probability["ci-runner"] > 0
-    assert belief.compromise_probability["dev-workstation"] > 0
+    assert belief.compromise_probability["developer"] > 0
     assert sum(belief.posterior.values()) == pytest.approx(1.0)
 
 
 def test_planner_selects_a_joint_plan_that_reduces_expected_loss(
     planner: ContainmentPlanner,
 ) -> None:
-    belief = planner.infer_incident("source-control")
+    belief = planner.infer_incident("source-repo")
     plan = planner.plan(
         belief,
         operational_weight=0.5,
@@ -91,7 +93,7 @@ def test_planner_selects_a_joint_plan_that_reduces_expected_loss(
 def test_high_operational_weight_can_prefer_no_action(
     planner: ContainmentPlanner,
 ) -> None:
-    belief = planner.infer_incident("source-control")
+    belief = planner.infer_incident("source-repo")
     plan = planner.plan(
         belief,
         operational_weight=100,
@@ -108,4 +110,3 @@ def test_float_importance_scores_flow_through_shared_softmax(
     transitions = planner.full_information_transitions(temperature=0.4)
     assert transitions
     assert all(0 <= value.choice_probability <= 1 for value in transitions.values())
-
