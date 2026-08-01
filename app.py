@@ -1201,7 +1201,7 @@ Coverage equals 1 only when strict containment holds across every enumerated pos
 
     with st.expander("Variable reference"):
         st.markdown(
-            """
+            r"""
 | Symbol | Meaning | Source or control |
 |---|---|---|
 | $G=(V,E)$ | Directed infrastructure graph | Active scenario |

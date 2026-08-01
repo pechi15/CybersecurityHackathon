@@ -53,10 +53,23 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
         "Attack paths",
         "Assets",
         "Scenario",
-        "Method",
+        "Decision model",
     ]
     assert any(
         "Recommended response" in markdown.value for markdown in app.markdown
+    )
+    assert any(
+        "Decision model documentation" in markdown.value
+        for markdown in app.markdown
+    )
+    documentation_sections = {
+        "1. Directed graph, importance, and attacker movement",
+        "2. Uncertain entry and delayed detection",
+        "3. Segmentation, expected loss, and containment choice",
+        "Variable reference",
+    }
+    assert documentation_sections.issubset(
+        {expander.label for expander in app.expander}
     )
 
     posture.select("Protect operations")
