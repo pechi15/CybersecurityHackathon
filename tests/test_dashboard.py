@@ -64,6 +64,10 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
         "Decision model documentation" in markdown.value
         for markdown in app.markdown
     )
+    assert any(
+        "D1 · Block" in markdown.value or "D1 · Quarantine" in markdown.value
+        for markdown in app.markdown
+    )
     documentation_sections = {
         "1. Directed graph, importance, and attacker movement",
         "2. Uncertain entry and delayed detection",
@@ -74,6 +78,57 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
         {expander.label for expander in app.expander}
     )
 
+    network_view = app.radio(key="network_view")
+    assert network_view.value == "Model decision"
+    assert network_view.options == [
+        "Model decision",
+        "Contained / blocked",
+        "Still operational",
+        "Residual attack graph",
+    ]
+    full_counts = {
+        metric.label: int(metric.value)
+        for metric in app.metric
+        if metric.label in {"Assets shown", "Relationships shown"}
+    }
+
+    network_view.set_value("Contained / blocked")
+    app = app.run(timeout=30)
+    assert not app.exception
+    contained_counts = {
+        metric.label: int(metric.value)
+        for metric in app.metric
+        if metric.label in {"Assets shown", "Relationships shown"}
+    }
+    assert contained_counts["Assets shown"] < full_counts["Assets shown"]
+    assert contained_counts["Relationships shown"] < full_counts["Relationships shown"]
+
+    app.radio(key="network_view").set_value("Still operational")
+    app = app.run(timeout=30)
+    assert not app.exception
+    assert app.radio(key="network_view").value == "Still operational"
+    operational_relationships = next(
+        int(metric.value)
+        for metric in app.metric
+        if metric.label == "Relationships shown"
+    )
+
+    app.radio(key="network_view").set_value("Residual attack graph")
+    app = app.run(timeout=30)
+    assert not app.exception
+    assert app.radio(key="network_view").value == "Residual attack graph"
+    residual_relationships = next(
+        int(metric.value)
+        for metric in app.metric
+        if metric.label == "Relationships shown"
+    )
+    assert residual_relationships <= operational_relationships
+    assert any(
+        metric.label == "Expected newly reachable assets"
+        for metric in app.metric
+    )
+
+    posture = app.selectbox(key="response_posture")
     posture.select("Protect operations")
     app = app.run(timeout=30)
     assert not app.exception

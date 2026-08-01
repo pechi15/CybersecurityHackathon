@@ -93,6 +93,12 @@ RESPONSE_POSTURES = {
         "description": "Avoid disruptive controls unless their modeled risk reduction is substantial.",
     },
 }
+NETWORK_VIEW_OPTIONS = (
+    "Model decision",
+    "Contained / blocked",
+    "Still operational",
+    "Residual attack graph",
+)
 
 
 def apply_styles() -> None:
@@ -242,6 +248,18 @@ class DatasetContext:
     label: str
     description: str
     revision: str = ""
+
+
+@dataclass(frozen=True)
+class AttackExposure:
+    """Posterior reachability remaining in one attack-graph state."""
+
+    node_probability: dict[str, float]
+    edge_probability: dict[tuple[str, str], float]
+
+    @property
+    def expected_newly_reachable_assets(self) -> float:
+        return sum(self.node_probability.values())
 
 
 @st.cache_resource
@@ -406,6 +424,128 @@ def relationship_label(value: str) -> str:
     return value.replace("_", " ").strip().lower()
 
 
+def attack_exposure(
+    engine: ContainmentGraph,
+    belief: IncidentBelief,
+    *,
+    quarantined_nodes: frozenset[str] = frozenset(),
+    cut_edges: frozenset[tuple[str, str]] = frozenset(),
+) -> AttackExposure:
+    """Calculate posterior residual reachability after one defender decision."""
+    residual_graph = engine.attack_graph().copy()
+    residual_graph.remove_nodes_from(
+        node_id for node_id in quarantined_nodes if node_id in residual_graph
+    )
+    residual_graph.remove_edges_from(
+        edge for edge in cut_edges if residual_graph.has_edge(*edge)
+    )
+    node_probability = {node_id: 0.0 for node_id in engine.assets}
+    edge_probability = {
+        (str(source), str(target)): 0.0
+        for source, target in residual_graph.edges()
+    }
+
+    for state, state_probability in belief.posterior.items():
+        compromised = {
+            str(node_id) for node_id in state.compromised_nodes
+        }
+        active_footholds = compromised.union({str(state.current_node)})
+        reachable = set(active_footholds)
+        for foothold in active_footholds:
+            if foothold in residual_graph:
+                reachable.update(nx.descendants(residual_graph, foothold))
+
+        for node_id in reachable.difference(compromised, quarantined_nodes):
+            if node_id in node_probability:
+                node_probability[node_id] += state_probability
+
+        for source, target in residual_graph.edges():
+            edge = (str(source), str(target))
+            if source in reachable and target not in compromised:
+                edge_probability[edge] += state_probability
+
+    return AttackExposure(
+        node_probability=node_probability,
+        edge_probability=edge_probability,
+    )
+
+
+def network_display_scope(
+    engine: ContainmentGraph,
+    planner: ContainmentPlanner,
+    belief: IncidentBelief,
+    plan: ContainmentPlan,
+    temperature: float,
+    view_mode: str,
+    residual_exposure: AttackExposure,
+) -> tuple[set[str], list[Any]]:
+    """Return the nodes and relationships visible in one response-plan view."""
+    if view_mode not in NETWORK_VIEW_OPTIONS:
+        raise ValueError(f"Unknown network view: {view_mode}")
+
+    quarantined = plan.quarantined_nodes
+
+    def is_explicit_cut(edge: Any) -> bool:
+        return (
+            (edge.source, edge.target) in plan.cut_edges
+            and planner.transition_for_relationship(
+                edge,
+                temperature=temperature,
+            )
+            is not None
+        )
+
+    if view_mode == "Model decision":
+        return set(engine.assets), list(engine.relationships)
+
+    if view_mode == "Still operational":
+        visible_nodes = set(engine.assets).difference(quarantined)
+        visible_edges = [
+            edge
+            for edge in engine.relationships
+            if edge.source in visible_nodes
+            and edge.target in visible_nodes
+            and not is_explicit_cut(edge)
+        ]
+        return visible_nodes, visible_edges
+
+    if view_mode == "Residual attack graph":
+        visible_edges = [
+            edge
+            for edge in engine.relationships
+            if planner.transition_for_relationship(
+                edge,
+                temperature=temperature,
+            )
+            is not None
+            and residual_exposure.edge_probability.get(
+                (edge.source, edge.target),
+                0.0,
+            )
+            > 1e-9
+        ]
+        visible_nodes = {
+            node_id
+            for node_id, probability in belief.compromise_probability.items()
+            if probability >= 0.05 and node_id not in quarantined
+        }
+        for edge in visible_edges:
+            visible_nodes.update((edge.source, edge.target))
+        return visible_nodes, visible_edges
+
+    visible_edges = [
+        edge
+        for edge in engine.relationships
+        if edge.source in quarantined
+        or edge.target in quarantined
+        or is_explicit_cut(edge)
+    ]
+    visible_nodes = set(quarantined)
+    for edge in visible_edges:
+        visible_nodes.update((edge.source, edge.target))
+    return visible_nodes, visible_edges
+
+
 def render_network(
     engine: ContainmentGraph,
     planner: ContainmentPlanner,
@@ -413,14 +553,44 @@ def render_network(
     belief: IncidentBelief,
     plan: ContainmentPlan,
     temperature: float,
+    baseline_exposure: AttackExposure,
+    residual_exposure: AttackExposure,
+    view_mode: str = "Model decision",
 ) -> None:
     importance = engine.importance_scores()
     risk = engine.risk_scores()
     levels = directed_levels(engine)
+    visible_nodes, visible_edges = network_display_scope(
+        engine,
+        planner,
+        belief,
+        plan,
+        temperature,
+        view_mode,
+        residual_exposure,
+    )
+    if not visible_nodes:
+        st.info(
+            "This response plan does not contain a proposed edge cut or node quarantine. "
+            "Choose Model decision or Still operational to inspect the network."
+        )
+        return
     pair_counts = Counter(
-        (edge.source, edge.target) for edge in engine.relationships
+        (edge.source, edge.target) for edge in visible_edges
     )
     pair_seen: defaultdict[tuple[str, str], int] = defaultdict(int)
+    node_action_number = {
+        action.node: index
+        for index, action in enumerate(plan.actions, start=1)
+        if action.kind == "node" and action.node is not None
+    }
+    edge_action_number = {
+        (action.source, action.target): index
+        for index, action in enumerate(plan.actions, start=1)
+        if action.kind == "edge"
+        and action.source is not None
+        and action.target is not None
+    }
     network = Network(
         height="700px",
         width="100%",
@@ -431,9 +601,15 @@ def render_network(
     )
 
     for node in engine.assets.values():
+        if node.id not in visible_nodes:
+            continue
         compromise = belief.compromise_probability[node.id]
         location = belief.location_probability[node.id]
         entry = belief.entry_probability[node.id]
+        baseline_reach = baseline_exposure.node_probability.get(node.id, 0.0)
+        residual_reach = residual_exposure.node_probability.get(node.id, 0.0)
+        reachability_removed = max(0.0, baseline_reach - residual_reach)
+        is_protected = residual_reach <= 1e-9 and reachability_removed >= 0.05
         color = probability_color(
             compromise,
             KIND_COLORS.get(node.kind, "#94a3b8"),
@@ -447,6 +623,8 @@ def render_network(
             if node.id == detected
             else "#5b21b6"
             if node.id in plan.quarantined_nodes
+            else "#0f766e"
+            if is_protected
             else "#b45309"
             if node.crown_jewel
             else KIND_BORDERS.get(node.kind, "#64748b")
@@ -455,7 +633,15 @@ def render_network(
         if node.id == detected:
             status_lines.append("ALERT")
         if node.id in plan.quarantined_nodes:
-            status_lines.append("QUARANTINED")
+            status_lines.append(
+                f"D{node_action_number[node.id]} · QUARANTINE"
+            )
+        elif residual_reach >= 0.05:
+            status_lines.append(f"RESIDUAL {residual_reach:.0%}")
+        elif is_protected:
+            status_lines.append("PROTECTED")
+        elif reachability_removed >= 0.05:
+            status_lines.append(f"REACH REDUCED {reachability_removed:.0%}")
         if node.crown_jewel:
             status_lines.append("CROWN JEWEL")
         display_label = wrap_node_label(node.name)
@@ -479,6 +665,9 @@ def render_network(
             f"<br>Entry likelihood: {entry:.1%}"
             f"<br>Current-location likelihood: {location:.1%}"
             f"<br>Compromise likelihood: {compromise:.1%}"
+            f"<br>Reachable before decision: {baseline_reach:.1%}"
+            f"<br>Residual reachability: {residual_reach:.1%}"
+            f"<br>Reachability removed: {reachability_removed:.1%}"
         )
         node_shape = NODE_SHAPES.get(node.kind, "box")
         network.add_node(
@@ -511,7 +700,7 @@ def render_network(
             },
         )
 
-    for edge in engine.relationships:
+    for edge in visible_edges:
         pair = (edge.source, edge.target)
         parallel_index = pair_seen[pair]
         pair_seen[pair] += 1
@@ -520,21 +709,48 @@ def render_network(
             temperature=temperature,
         )
         is_cut = pair in plan.cut_edges and transition is not None
+        is_quarantine_boundary = (
+            edge.source in plan.quarantined_nodes
+            or edge.target in plan.quarantined_nodes
+        )
         if transition:
+            residual_route_probability = residual_exposure.edge_probability.get(
+                pair,
+                0.0,
+            )
             detail = (
                 f"Attacker choice: {transition.choice_probability:.1%}<br>"
                 f"Traversal success: {transition.success_probability:.1%}<br>"
-                f"Effective move: {transition.transition_probability:.1%}"
+                f"Effective move: {transition.transition_probability:.1%}<br>"
+                f"Residual route likelihood: {residual_route_probability:.1%}"
             )
-            width = 1 + transition.transition_probability * 6
-            color = "#dc2626" if is_cut else "#c65d18"
+            width = max(
+                1 + transition.transition_probability * 6,
+                1 + residual_route_probability * 5,
+            )
+            color = (
+                "#dc2626"
+                if is_cut
+                else "#7c3aed"
+                if is_quarantine_boundary
+                else "#d97706"
+                if residual_route_probability > 1e-9
+                else "#c65d18"
+            )
         else:
+            residual_route_probability = 0.0
             detail = "operational dependency"
             width = 1
-            color = "#dc2626" if is_cut else "#94a3b8"
+            color = "#7c3aed" if is_quarantine_boundary else "#94a3b8"
+        if is_cut:
+            detail += "<br>Status: proposed directed block"
+        elif is_quarantine_boundary:
+            detail += "<br>Status: removed by asset quarantine"
         edge_text = relationship_label(edge.relationship)
         if is_cut:
-            edge_text = f"BLOCK · {edge_text}"
+            edge_text = f"D{edge_action_number[pair]} · BLOCK · {edge_text}"
+        elif is_quarantine_boundary:
+            edge_text = f"ISOLATE · {edge_text}"
         if pair_counts[pair] > 1:
             smooth = {
                 "enabled": True,
@@ -558,13 +774,21 @@ def render_network(
             label=edge_text,
             color=color,
             width=width,
-            dashes=is_cut or transition is None,
+            dashes=is_cut or is_quarantine_boundary or transition is None,
             arrows={"to": {"enabled": True, "scaleFactor": 0.72}},
             smooth=smooth,
             font={
                 "size": 9,
                 "face": "Arial, system-ui, sans-serif",
-                "color": "#475569" if not is_cut else "#991b1b",
+                "color": (
+                    "#991b1b"
+                    if is_cut
+                    else "#5b21b6"
+                    if is_quarantine_boundary
+                    else "#92400e"
+                    if residual_route_probability > 1e-9
+                    else "#475569"
+                ),
                 "background": "#ffffff",
                 "strokeWidth": 3,
                 "strokeColor": "#ffffff",
@@ -859,6 +1083,101 @@ with graph_tab:
         "Read from left to right along the arrows. Asset names and relationship types are shown "
         "on the graph; hover for probabilities, protocol, risk, and ownership details."
     )
+    baseline_exposure = attack_exposure(engine, belief)
+    residual_exposure = attack_exposure(
+        engine,
+        belief,
+        quarantined_nodes=plan.quarantined_nodes,
+        cut_edges=plan.cut_edges,
+    )
+    baseline_expected_reach = baseline_exposure.expected_newly_reachable_assets
+    residual_expected_reach = residual_exposure.expected_newly_reachable_assets
+    expected_reach_removed = max(
+        0.0,
+        baseline_expected_reach - residual_expected_reach,
+    )
+
+    with st.container(border=True):
+        decision_body, residual_metric, coverage_metric, impact_metric = st.columns(
+            [3.2, 1, 1, 1]
+        )
+        decision_body.markdown("#### Model decision on the topology")
+        if plan.actions:
+            decision_lines = []
+            for index, action in enumerate(plan.actions, start=1):
+                if action.kind == "edge" and action.source and action.target:
+                    decision_lines.append(
+                        f"**D{index} · Block** {engine.assets[action.source].name} → "
+                        f"{engine.assets[action.target].name}"
+                    )
+                elif action.node:
+                    decision_lines.append(
+                        f"**D{index} · Quarantine** {engine.assets[action.node].name}"
+                    )
+            decision_body.markdown("  \n".join(decision_lines))
+        else:
+            decision_body.markdown(
+                "**No immediate segmentation action.** Monitoring has the lowest modeled loss."
+            )
+        decision_body.caption(
+            "D-number labels on the graph map directly to the selected response operations."
+        )
+        residual_metric.metric(
+            "Expected newly reachable assets",
+            f"{residual_expected_reach:.2f}",
+            f"−{expected_reach_removed:.2f} after decision",
+            delta_color="inverse",
+        )
+        coverage_metric.metric(
+            "Strict-state coverage",
+            f"{plan.containment_coverage:.1%}",
+        )
+        impact_metric.metric(
+            "Operational impact",
+            f"{plan.operational_impact:.1f}",
+        )
+
+    network_view = st.radio(
+        "Network view",
+        NETWORK_VIEW_OPTIONS,
+        horizontal=True,
+        key="network_view",
+        help=(
+            "Filter the visualization using the selected response plan. "
+            "This does not change or recalculate the recommendation."
+        ),
+    )
+    view_descriptions = {
+        "Model decision": (
+            "The full topology with D-numbered actions, amber residual routes, and protected assets."
+        ),
+        "Contained / blocked": (
+            "Only quarantined assets, their isolation boundary, and explicitly blocked directed routes."
+        ),
+        "Still operational": (
+            "Only assets and relationships that remain available after the proposed response."
+        ),
+        "Residual attack graph": (
+            "Only directed attack routes that remain reachable from a modeled attacker foothold."
+        ),
+    }
+    visible_nodes, visible_edges = network_display_scope(
+        engine,
+        planner,
+        belief,
+        plan,
+        temperature,
+        network_view,
+        residual_exposure,
+    )
+    view_summary = st.columns(4)
+    view_summary[0].metric("Assets shown", len(visible_nodes))
+    view_summary[1].metric("Relationships shown", len(visible_edges))
+    view_summary[2].metric("Quarantined assets", len(plan.quarantined_nodes))
+    view_summary[3].metric("Blocked routes", len(plan.cut_edges))
+    st.caption(
+        f"{view_descriptions[network_view]} Display filter only; the response plan is unchanged."
+    )
     st.markdown(
         """
         <div class="cg-legend">
@@ -874,13 +1193,25 @@ with graph_tab:
           <span><i class="cg-dot" style="background:#f59e0b"></i>Elevated probability</span>
           <span><i class="cg-dot" style="background:#ffffff;border:2px solid #b45309"></i>Crown jewel</span>
           <span><i class="cg-dot" style="background:#7c3aed;border-radius:2px"></i>Quarantined</span>
+          <span style="color:#d97706">━━▶ Residual attacker route</span>
+          <span style="color:#0f766e">PROTECTED · Reachability removed</span>
           <span style="color:#dc2626">━━▶ Blocked relationship</span>
           <span style="color:#94a3b8">┄┄▶ Operational dependency</span>
         </div>
         """,
         unsafe_allow_html=True,
     )
-    render_network(engine, planner, detected, belief, plan, temperature)
+    render_network(
+        engine,
+        planner,
+        detected,
+        belief,
+        plan,
+        temperature,
+        baseline_exposure,
+        residual_exposure,
+        network_view,
+    )
 
 with plan_tab:
     st.markdown("### Recommended response plan")
@@ -1481,6 +1812,17 @@ $$
 $$
 
 Coverage equals 1 only when strict containment holds across every enumerated posterior state. A lower value can be selected when stricter segmentation costs too much operationally under $\lambda$.
+
+The graph's residual overlay reports the posterior probability that an uncompromised asset remains reachable after the selected decision:
+
+$$
+r_v(d)=\sum_X b(X)\,
+\mathbf 1\!\left[
+v\in\mathrm{Reach}_{G_d}(C_X\cup\{x_X\})\setminus C_X
+\right].
+$$
+
+Amber routes participate in at least one residual path, while **PROTECTED** means the asset had baseline reachability that the selected action reduced to zero. The displayed expected newly reachable asset count is $\sum_v r_v(d)$.
             """
         )
 
