@@ -72,16 +72,13 @@ python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The dashboard starts with bundled incident datasets and can optionally read scenarios from one configured Supabase workspace. Every source feeds the same Bayesian inference and containment planner. Choose a dataset and alert location, then adjust:
+The dashboard starts with bundled incident datasets and can optionally read scenarios from one configured Supabase workspace. Every source feeds the same Bayesian inference and containment planner. Choose a dataset, alert location, response posture, and action budget. The posture provides a clear operational choice:
 
-- attacker temperature `τ`;
-- entry lookback;
-- maximum telemetry delay;
-- planning horizon;
-- operational-impact weight `λ`;
-- maximum containment operations.
+- **Containment first** accepts more disruption to reduce modeled spread;
+- **Balanced** weighs security and continuity evenly;
+- **Protect operations** requires stronger risk reduction before selecting disruptive controls.
 
-The dashboard colors nodes by inferred compromise probability, displays likely hidden histories, and marks selected quarantines and cuts. Switching datasets rebuilds the topology and posterior; planner control values remain in place, while an alert node that does not exist in the new graph resets to that dataset's default.
+Attacker temperature `τ`, entry lookback, telemetry delay, and planning horizon remain available under **Advanced model settings**. The professional light interface leads with the recommended response. Its network view layers directed attack flow from left to right, uses infrastructure-specific node shapes, wraps asset names, labels relationship types, separates parallel links, colors nodes by inferred compromise probability, and marks selected quarantines and cuts. Switching datasets rebuilds the topology and posterior; response settings remain in place, while an alert node that does not exist in the new graph resets to that dataset's default.
 
 ## Included demonstration datasets
 

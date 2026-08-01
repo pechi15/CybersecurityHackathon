@@ -1,4 +1,4 @@
 networkx>=3.2.1,<4
 pyvis>=0.3.2,<1
-streamlit>=1.37,<2
+streamlit>=1.50,<2
 supabase>=2,<3

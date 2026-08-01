@@ -31,3 +31,35 @@ def test_dashboard_switches_every_bundled_scenario() -> None:
         app = app.run(timeout=30)
         assert not app.exception
         assert app.selectbox(key="detected_node").value == expected_detected
+
+
+def test_dashboard_exposes_guided_response_workflow() -> None:
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
+
+    posture = app.selectbox(key="response_posture")
+    assert posture.value == "Balanced"
+    assert posture.options == [
+        "Containment first",
+        "Balanced",
+        "Protect operations",
+    ]
+    assert [tab.label for tab in app.tabs] == [
+        "Network",
+        "Response plan",
+        "Attacker belief",
+        "Attack paths",
+        "Assets",
+        "Scenario",
+        "Method",
+    ]
+    assert any(
+        "Recommended response" in markdown.value for markdown in app.markdown
+    )
+
+    posture.select("Protect operations")
+    app = app.run(timeout=30)
+    assert not app.exception
+    assert app.selectbox(key="response_posture").value == "Protect operations"
