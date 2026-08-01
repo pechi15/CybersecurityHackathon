@@ -82,6 +82,15 @@ for edge in agent.run():
     print(edge.source, edge.target, edge.probability)
 ```
 
+## Containment game model
+
+[`graph_agent/containment_game.py`](graph_agent/containment_game.py) documents
+the partially observable Stackelberg formulation for containment when the
+detected node may not be the attacker's original entry point. It includes
+executable reference functions for first-alert posterior inference, sequential
+Bayesian belief updates, defender marginals, attacker mixed strategies, system
+impact, and discounted attacker/defender payoffs.
+
 ## Tests
 
 ```bash
