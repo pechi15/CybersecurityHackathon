@@ -6,6 +6,12 @@ Cybersecurity Containment Graph is an incident-response decision-support system 
 
 The project combines asset topology, importance scoring, probabilistic attacker behavior, Bayesian intrusion inference, and impact-aware containment planning in one Python codebase. The Streamlit dashboard makes the result inspectable; it does not automatically enforce a network change.
 
+## Dashboard preview
+
+![Containment topology showing the selected quarantine, contained segment, reduced attacker reach, crown jewels, and available-service mesh](docs/assets/containment-topology.png)
+
+*The flagship scenario after containment. The dashed green boundary groups the contained segment, orange paths show residual attacker reach, and the blue mesh highlights services that remain available.*
+
 ## What the system does
 
 Given a directed infrastructure graph and an alert location, the system:
