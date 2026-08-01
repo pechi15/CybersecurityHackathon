@@ -107,48 +107,170 @@ def apply_styles() -> None:
     st.markdown(
         """
         <style>
+        :root {
+            color-scheme: light;
+            --cg-bg: #f6f8fb;
+            --cg-surface: #ffffff;
+            --cg-surface-subtle: #f8fafc;
+            --cg-border: #dbe3ec;
+            --cg-border-strong: #c8d3df;
+            --cg-ink: #152033;
+            --cg-muted: #5f6f82;
+            --cg-brand: #075f82;
+            --cg-brand-soft: #edf6fa;
+            --cg-success: #0f766e;
+        }
+        .stApp {
+            background: var(--cg-bg);
+            color: var(--cg-ink);
+            font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont,
+                "Segoe UI", sans-serif;
+        }
+        [data-testid="stHeader"] {
+            border-bottom: 1px solid rgba(219, 227, 236, 0.82);
+            background: rgba(246, 248, 251, 0.94);
+        }
         .block-container {
-            max-width: 1480px;
-            padding-top: 1.5rem;
-            padding-bottom: 3rem;
+            max-width: 1520px;
+            padding-top: 1.65rem;
+            padding-bottom: 3.5rem;
         }
         [data-testid="stSidebar"] {
-            border-right: 1px solid #e2e8f0;
-            background: #ffffff;
+            min-width: 20.5rem;
+            border-right: 1px solid var(--cg-border);
+            background: var(--cg-surface);
+        }
+        [data-testid="stSidebar"] > div:first-child {
+            padding-top: 1.25rem;
         }
         [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {
             line-height: 1.45;
         }
+        [data-testid="stSidebar"] h4 {
+            margin: 1.1rem 0 0.45rem;
+            color: #334155;
+            font-size: 0.78rem;
+            font-weight: 760;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+        }
+        .cg-sidebar-brand {
+            padding: 0.1rem 0 0.35rem;
+        }
+        .cg-sidebar-brand span {
+            display: block;
+            margin-bottom: 0.25rem;
+            color: var(--cg-brand);
+            font-size: 0.7rem;
+            font-weight: 760;
+            letter-spacing: 0.11em;
+            text-transform: uppercase;
+        }
+        .cg-sidebar-brand strong {
+            display: block;
+            color: var(--cg-ink);
+            font-size: 1.18rem;
+            line-height: 1.25;
+        }
+        .cg-sidebar-brand p {
+            margin: 0.35rem 0 0;
+            color: var(--cg-muted);
+            font-size: 0.84rem;
+        }
+        .cg-assurance {
+            padding: 0.8rem 0.9rem;
+            border: 1px solid var(--cg-border);
+            border-radius: 8px;
+            background: var(--cg-surface-subtle);
+        }
+        .cg-assurance strong,
+        .cg-assurance span {
+            display: block;
+        }
+        .cg-assurance strong {
+            margin-bottom: 0.2rem;
+            color: #334155;
+            font-size: 0.78rem;
+        }
+        .cg-assurance span {
+            color: var(--cg-muted);
+            font-size: 0.74rem;
+            line-height: 1.4;
+        }
+        [data-baseweb="select"] > div,
+        [data-baseweb="input"] {
+            border-color: var(--cg-border-strong);
+            border-radius: 7px;
+            background: var(--cg-surface);
+        }
+        .stButton button {
+            min-height: 2.5rem;
+            border-color: var(--cg-border-strong);
+            border-radius: 7px;
+            background: var(--cg-surface);
+            color: #334155;
+            font-weight: 650;
+            box-shadow: none;
+        }
+        .stButton button:hover {
+            border-color: #7b91a8;
+            color: var(--cg-brand);
+        }
+        [data-testid="stVerticalBlockBorderWrapper"] {
+            border-color: var(--cg-border);
+            border-radius: 9px;
+            background: var(--cg-surface);
+        }
         [data-testid="stMetric"] {
-            min-height: 82px;
-            padding: 0.35rem 0.9rem;
-            border: 0;
-            border-left: 2px solid #cbd5e1;
-            border-radius: 0;
-            background: transparent;
+            min-height: 92px;
+            padding: 0.78rem 0.95rem;
+            border: 1px solid var(--cg-border);
+            border-radius: 8px;
+            background: var(--cg-surface);
             box-shadow: none;
         }
         [data-testid="stMetricLabel"] {
-            color: #64748b;
+            color: var(--cg-muted);
+            font-size: 0.76rem;
+            font-weight: 650;
+        }
+        [data-testid="stMetricValue"] {
+            color: var(--cg-ink);
+            font-weight: 680;
+            letter-spacing: -0.02em;
         }
         .stTabs [data-baseweb="tab-list"] {
-            gap: 0.35rem;
+            gap: 0.15rem;
+            padding: 0.2rem;
+            border: 1px solid var(--cg-border);
+            border-radius: 8px;
+            background: var(--cg-surface);
             overflow-x: auto;
         }
         .stTabs [data-baseweb="tab"] {
-            height: 3rem;
-            padding: 0 0.9rem;
-            border-radius: 0;
+            height: 2.65rem;
+            padding: 0 0.82rem;
+            border-radius: 6px;
+            color: #526278;
+            font-weight: 620;
+        }
+        .stTabs [data-baseweb="tab"][aria-selected="true"] {
+            background: var(--cg-brand-soft);
+            color: var(--cg-brand);
+        }
+        .stTabs [data-baseweb="tab-highlight"] {
+            display: none;
         }
         .cg-hero {
             display: flex;
             justify-content: space-between;
-            align-items: flex-end;
+            align-items: center;
             gap: 1.5rem;
-            padding: 0.25rem 0 1.25rem;
-            margin-bottom: 1.25rem;
-            border-bottom: 1px solid #dbe5ef;
-            background: transparent;
+            padding: 1.25rem 1.35rem;
+            margin-bottom: 1rem;
+            border: 1px solid var(--cg-border);
+            border-radius: 10px;
+            background: var(--cg-surface);
             box-shadow: none;
         }
         .cg-eyebrow {
@@ -161,15 +283,18 @@ def apply_styles() -> None:
         }
         .cg-hero h1 {
             margin: 0;
-            color: #172033;
+            color: var(--cg-ink);
             font-size: clamp(1.75rem, 4vw, 2.25rem);
+            font-weight: 720;
+            letter-spacing: -0.035em;
             line-height: 1.15;
         }
         .cg-hero p {
             max-width: 760px;
             margin: 0.55rem 0 0;
-            color: #526278;
-            font-size: 1rem;
+            color: var(--cg-muted);
+            font-size: 0.96rem;
+            line-height: 1.5;
         }
         .cg-pills {
             display: flex;
@@ -183,8 +308,22 @@ def apply_styles() -> None:
             border: 0;
             border-radius: 0;
             background: transparent;
-            color: #64748b;
+            color: var(--cg-muted);
             font-size: 0.78rem;
+        }
+        .cg-pill-status {
+            color: var(--cg-success);
+            font-weight: 700;
+        }
+        .cg-pill-status::before {
+            content: "";
+            display: inline-block;
+            width: 0.42rem;
+            height: 0.42rem;
+            margin-right: 0.35rem;
+            border-radius: 50%;
+            background: var(--cg-success);
+            vertical-align: 0.08rem;
         }
         .cg-pill-featured {
             color: #0f766e;
@@ -199,17 +338,75 @@ def apply_styles() -> None:
         }
         .cg-recommendation {
             margin: 1rem 0 1.2rem;
-            padding: 1rem 1.15rem;
-            border: 1px solid #dbe5ef;
-            border-left: 4px solid #0f5d8c;
-            border-radius: 4px;
-            background: #ffffff;
+            padding: 1rem 1.15rem 1.05rem;
+            border: 1px solid #bfd3df;
+            border-left: 4px solid var(--cg-brand);
+            border-radius: 8px;
+            background: var(--cg-surface);
         }
         .cg-recommendation strong {
-            color: #172033;
+            color: var(--cg-ink);
+            font-size: 1.02rem;
         }
         .cg-recommendation span {
-            color: #526278;
+            color: var(--cg-muted);
+        }
+        .cg-recommendation-label {
+            display: inline-block;
+            margin-bottom: 0.28rem;
+            color: var(--cg-brand) !important;
+            font-size: 0.72rem;
+            font-weight: 760;
+            letter-spacing: 0.09em;
+            text-transform: uppercase;
+        }
+        .cg-control-intro {
+            margin-bottom: 0.2rem;
+        }
+        .cg-control-intro strong {
+            display: block;
+            margin-bottom: 0.12rem;
+            color: var(--cg-ink);
+            font-size: 0.92rem;
+        }
+        .cg-control-intro span {
+            color: var(--cg-muted);
+            font-size: 0.79rem;
+        }
+        .cg-stat-grid {
+            display: grid;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 0;
+            margin: 0.8rem 0 0.55rem;
+            border: 1px solid var(--cg-border);
+            border-radius: 8px;
+            background: var(--cg-surface);
+            overflow: hidden;
+        }
+        .cg-stat {
+            min-width: 0;
+            padding: 0.72rem 0.85rem;
+            border-right: 1px solid var(--cg-border);
+        }
+        .cg-stat:last-child {
+            border-right: 0;
+        }
+        .cg-stat-value,
+        .cg-stat-label {
+            display: block;
+        }
+        .cg-stat-value {
+            color: var(--cg-ink);
+            font-size: 1.02rem;
+            font-weight: 720;
+            line-height: 1.2;
+        }
+        .cg-stat-label {
+            margin-top: 0.18rem;
+            color: var(--cg-muted);
+            font-size: 0.7rem;
+            font-weight: 620;
+            line-height: 1.25;
         }
         .cg-legend {
             display: flex;
@@ -232,14 +429,34 @@ def apply_styles() -> None:
             font-size: 0.78rem;
         }
         [data-testid="stIFrame"] {
-            border: 1px solid #e2e8f0;
-            border-radius: 6px;
-            background: #ffffff;
+            border: 1px solid var(--cg-border);
+            border-radius: 9px;
+            background: var(--cg-surface);
             box-shadow: none;
+        }
+        [data-testid="stExpander"] {
+            border-color: var(--cg-border);
+            border-radius: 8px;
+            background: var(--cg-surface);
+        }
+        [data-testid="stDataFrame"] {
+            border: 1px solid var(--cg-border);
+            border-radius: 8px;
+            overflow: hidden;
         }
         @media (max-width: 900px) {
             .cg-hero { align-items: flex-start; flex-direction: column; }
             .cg-pills { justify-content: flex-start; }
+            .cg-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+            .cg-stat { border-bottom: 1px solid var(--cg-border); }
+            .cg-stat:nth-child(2n) { border-right: 0; }
+            .cg-stat:last-child { border-bottom: 0; }
+        }
+        @media (max-width: 620px) {
+            .block-container { padding-left: 0.85rem; padding-right: 0.85rem; }
+            .cg-hero { padding: 1rem; }
+            .cg-stat-grid { grid-template-columns: 1fr; }
+            .cg-stat { border-right: 0; }
         }
         </style>
         """,
@@ -825,6 +1042,52 @@ def network_display_scope(
     return visible_nodes, visible_edges
 
 
+def professionalize_network_html(network_html: str) -> str:
+    """Apply the dashboard's restrained visual system inside the graph iframe."""
+    styles = """
+<style id="network-interface-styles">
+html, body {
+    margin: 0;
+    background: #ffffff;
+    color: #152033;
+    font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont,
+        "Segoe UI", sans-serif;
+}
+#mynetwork {
+    border: 0 !important;
+    border-radius: 8px;
+    background: #ffffff;
+}
+div.vis-tooltip {
+    max-width: 320px;
+    padding: 10px 12px;
+    border: 1px solid #c8d3df;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.98);
+    color: #334155;
+    font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont,
+        "Segoe UI", sans-serif;
+    font-size: 12px;
+    line-height: 1.45;
+    box-shadow: 0 8px 24px rgba(30, 41, 59, 0.12);
+}
+div.vis-network div.vis-navigation div.vis-button {
+    width: 30px;
+    height: 30px;
+    border: 1px solid #c8d3df;
+    border-radius: 7px;
+    background-color: rgba(255, 255, 255, 0.96);
+    box-shadow: 0 1px 2px rgba(30, 41, 59, 0.08);
+}
+div.vis-network div.vis-navigation div.vis-button:hover {
+    border-color: #7b91a8;
+    box-shadow: 0 2px 5px rgba(30, 41, 59, 0.12);
+}
+</style>
+"""
+    return network_html.replace("</head>", f"{styles}\n</head>")
+
+
 def render_network(
     engine: ContainmentGraph,
     planner: ContainmentPlanner,
@@ -1130,7 +1393,7 @@ def render_network(
             }
         )
     )
-    network_html = network.generate_html()
+    network_html = professionalize_network_html(network.generate_html())
     if show_available_mesh:
         operational_nodes, operational_relationships = network_display_scope(
             engine,
@@ -1228,9 +1491,17 @@ st.set_page_config(
 )
 apply_styles()
 
-st.sidebar.markdown("## Incident setup")
-st.sidebar.caption("Configure the alert and choose how aggressively to contain it.")
-st.sidebar.markdown("#### Scenario")
+st.sidebar.markdown(
+    """
+    <div class="cg-sidebar-brand">
+      <span>Incident workspace</span>
+      <strong>Analysis setup</strong>
+      <p>Configure the evidence and response constraints for this decision.</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+st.sidebar.markdown("#### 1 · Scenario")
 dataset = choose_dataset()
 engine = dataset.graph
 planner = ContainmentPlanner(engine)
@@ -1271,7 +1542,7 @@ if st.session_state.get("detected_node") not in candidate_ids:
     st.session_state["detected_node"] = default_detected
 
 st.sidebar.divider()
-st.sidebar.markdown("#### Detection")
+st.sidebar.markdown("#### 2 · Detection")
 detected = st.sidebar.selectbox(
     "Alert detected at",
     candidate_ids,
@@ -1282,7 +1553,7 @@ st.sidebar.caption(
     "The alert location is evidence—not an assumption about the original entry point or current location."
 )
 
-st.sidebar.markdown("#### Response")
+st.sidebar.markdown("#### 3 · Response")
 posture = st.sidebar.selectbox(
     "Response posture",
     list(RESPONSE_POSTURES),
@@ -1334,7 +1605,12 @@ with st.sidebar.expander("Advanced model settings"):
 
 st.sidebar.divider()
 st.sidebar.markdown(
-    "<div class='cg-footnote'>Decision support only. Every containment action requires human approval.</div>",
+    """
+    <div class="cg-assurance">
+      <strong>Human-controlled response</strong>
+      <span>Decision support only. No network action is executed automatically, and every proposed control requires approval.</span>
+    </div>
+    """,
     unsafe_allow_html=True,
 )
 
@@ -1387,7 +1663,7 @@ likely_current, likely_current_probability = max(
 )
 likely_current_name = engine.assets[likely_current].name
 showcase_pill = (
-    '<span class="cg-pill cg-pill-featured">Main example</span>'
+    '<span class="cg-pill cg-pill-featured">Flagship scenario</span>'
     if engine.metadata.get("showcase")
     else ""
 )
@@ -1402,11 +1678,11 @@ st.markdown(
         <p>{escape(dataset.description or 'Model probable attacker movement and choose an impact-aware response.')}</p>
       </div>
       <div class="cg-pills">
+        <span class="cg-pill cg-pill-status">Analysis ready</span>
         {showcase_pill}
         <span class="cg-pill">{escape(dataset.label)}</span>
-        <span class="cg-pill">{escape(dataset.source)}</span>
-        <span class="cg-pill">{len(engine.assets)} assets</span>
-        <span class="cg-pill">{len(engine.relationships)} directed links</span>
+        <span class="cg-pill">Alert: {escape(engine.assets[detected].name)}</span>
+        <span class="cg-pill">{len(engine.assets)} assets / {len(engine.relationships)} links</span>
         <span class="cg-pill">{crown_jewel_count} crown jewels</span>
       </div>
     </div>
@@ -1452,8 +1728,8 @@ if plan.actions:
     )
     st.markdown(
         f"""
-        <div class="cg-recommendation">
-          <span>Recommended response</span><br>
+        <div class="cg-recommendation" role="status" aria-label="Recommended response">
+          <span class="cg-recommendation-label">Recommended response</span><br>
           <strong>{primary_action}{escape(action_suffix)}</strong><br>
           <span>{plan.risk_reduction_percent:.1f}% expected risk reduction · {coverage_text}</span>
         </div>
@@ -1493,8 +1769,8 @@ else:
 with graph_tab:
     st.markdown("### Directed network topology")
     st.caption(
-        "Read from left to right along the arrows. Asset names and relationship types are shown "
-        "on the graph; hover for probabilities, protocol, risk, and ownership details."
+        "Read from left to right along the arrows. Decision annotations stay visible; hover for "
+        "relationship, probability, protocol, risk, and ownership detail."
     )
     baseline_exposure = attack_exposure(engine, belief)
     residual_exposure = attack_exposure(
@@ -1550,47 +1826,57 @@ with graph_tab:
             f"{plan.operational_impact:.1f}",
         )
 
-    network_view = st.radio(
-        "Network view",
-        NETWORK_VIEW_OPTIONS,
-        horizontal=True,
-        key="network_view",
-        help=(
-            "Filter the visualization using the selected response plan. "
-            "This does not change or recalculate the recommendation."
-        ),
-    )
-    boundary_control, mesh_control, annotation_control = st.columns(3)
-    with boundary_control:
-        show_containment_boundary = st.toggle(
-            "Show contained segment boundary",
-            value=True,
-            key="show_containment_boundary",
+    with st.container(border=True):
+        st.markdown(
+            """
+            <div class="cg-control-intro">
+              <strong>Visualization controls</strong>
+              <span>Change what is displayed without recalculating the response plan.</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        network_view = st.radio(
+            "Network view",
+            NETWORK_VIEW_OPTIONS,
+            horizontal=True,
+            key="network_view",
             help=(
-                "Enclose quarantined assets and connected assets whose modeled "
-                "attacker reachability falls to zero after the decision."
+                "Filter the visualization using the selected response plan. "
+                "This does not change or recalculate the recommendation."
             ),
         )
-    with mesh_control:
-        show_available_mesh = st.toggle(
-            "Show available service mesh",
-            value=True,
-            key="show_available_mesh",
-            help=(
-                "Enclose managed, non-quarantined assets and connect them only through "
-                "relationships that remain available after containment."
-            ),
-        )
-    with annotation_control:
-        show_full_annotations = st.toggle(
-            "Show full graph annotations",
-            value=False,
-            key="show_full_graph_annotations",
-            help=(
-                "Show every relationship label and residual node percentage. "
-                "Leave off for the compact decision-focused view."
-            ),
-        )
+        boundary_control, mesh_control, annotation_control = st.columns(3)
+        with boundary_control:
+            show_containment_boundary = st.toggle(
+                "Contained segment boundary",
+                value=True,
+                key="show_containment_boundary",
+                help=(
+                    "Enclose quarantined assets and connected assets whose modeled "
+                    "attacker reachability falls to zero after the decision."
+                ),
+            )
+        with mesh_control:
+            show_available_mesh = st.toggle(
+                "Available service mesh",
+                value=True,
+                key="show_available_mesh",
+                help=(
+                    "Enclose managed, non-quarantined assets and connect them only through "
+                    "relationships that remain available after containment."
+                ),
+            )
+        with annotation_control:
+            show_full_annotations = st.toggle(
+                "Full graph annotations",
+                value=False,
+                key="show_full_graph_annotations",
+                help=(
+                    "Show every relationship label and residual node percentage. "
+                    "Leave off for the compact decision-focused view."
+                ),
+            )
     view_descriptions = {
         "Model decision": (
             "The full topology with D-numbered actions, amber residual routes, and protected assets."
@@ -1621,46 +1907,21 @@ with graph_tab:
         for node_id, node in engine.assets.items()
         if node.kind != "external" and node_id not in plan.quarantined_nodes
     }
-    view_summary = st.columns(5)
-    view_summary[0].metric("Assets shown", len(visible_nodes))
-    view_summary[1].metric("Relationships shown", len(visible_edges))
-    view_summary[2].metric(
-        "Contained assets",
-        len(contained.intersection(visible_nodes)),
-    )
-    view_summary[3].metric(
-        "Available assets",
-        len(available_nodes.intersection(visible_nodes)),
-    )
-    view_summary[4].metric("Blocked routes", len(plan.cut_edges))
-    st.caption(
-        f"{view_descriptions[network_view]} Display filter only; the response plan is unchanged. "
-        "Hover for relationship and probability detail; drag to pan and use the graph controls to zoom or fit."
-    )
     st.markdown(
-        """
-        <div class="cg-legend">
-          <span>△ External</span>
-          <span>○ Device</span>
-          <span>◇ Network</span>
-          <span>▭ Service / compute</span>
-          <span>⬡ Control / orchestrator</span>
-          <span>▤ Database</span>
-        </div>
-        <div class="cg-legend">
-          <span><i class="cg-dot" style="background:#dc2626"></i>Alert / high compromise probability</span>
-          <span><i class="cg-dot" style="background:#f59e0b"></i>Elevated probability</span>
-          <span><i class="cg-dot" style="background:#ffffff;border:2px solid #b45309"></i>Crown jewel</span>
-          <span><i class="cg-dot" style="background:#7c3aed;border-radius:2px"></i>Quarantined</span>
-          <span><i style="display:inline-block;width:1.35rem;height:.7rem;border:2px dashed #0f766e;border-radius:5px"></i>Contained segment boundary</span>
-          <span><i style="display:inline-block;width:1.35rem;height:.7rem;border:1.5px dotted #0369a1;border-radius:5px;background:rgba(3,105,161,.05)"></i>Available service mesh</span>
-          <span style="color:#d97706">━━▶ Residual attacker route</span>
-          <span style="color:#0f766e">PROTECTED · Reachability removed</span>
-          <span style="color:#dc2626">━━▶ Blocked relationship</span>
-          <span style="color:#94a3b8">┄┄▶ Operational dependency</span>
+        f"""
+        <div class="cg-stat-grid" role="group" aria-label="Visible network summary">
+          <div class="cg-stat"><span class="cg-stat-value">{len(visible_nodes)}</span><span class="cg-stat-label">Assets shown</span></div>
+          <div class="cg-stat"><span class="cg-stat-value">{len(visible_edges)}</span><span class="cg-stat-label">Relationships shown</span></div>
+          <div class="cg-stat"><span class="cg-stat-value">{len(contained.intersection(visible_nodes))}</span><span class="cg-stat-label">Contained assets</span></div>
+          <div class="cg-stat"><span class="cg-stat-value">{len(available_nodes.intersection(visible_nodes))}</span><span class="cg-stat-label">Available assets</span></div>
+          <div class="cg-stat"><span class="cg-stat-value">{len(plan.cut_edges)}</span><span class="cg-stat-label">Blocked routes</span></div>
         </div>
         """,
         unsafe_allow_html=True,
+    )
+    st.caption(
+        f"{view_descriptions[network_view]} Display filter only; the response plan is unchanged. "
+        "Hover for relationship and probability detail; drag to pan and use the graph controls to zoom or fit."
     )
     render_network(
         engine,
@@ -1676,6 +1937,32 @@ with graph_tab:
         show_available_mesh,
         show_full_annotations,
     )
+    with st.expander("Legend and graph conventions"):
+        st.markdown(
+            """
+            <div class="cg-legend">
+              <span>△ External</span>
+              <span>○ Device</span>
+              <span>◇ Network</span>
+              <span>▭ Service / compute</span>
+              <span>⬡ Control / orchestrator</span>
+              <span>▤ Database</span>
+            </div>
+            <div class="cg-legend">
+              <span><i class="cg-dot" style="background:#dc2626"></i>Alert / high compromise probability</span>
+              <span><i class="cg-dot" style="background:#f59e0b"></i>Elevated probability</span>
+              <span><i class="cg-dot" style="background:#ffffff;border:2px solid #b45309"></i>Crown jewel</span>
+              <span><i class="cg-dot" style="background:#7c3aed;border-radius:2px"></i>Quarantined</span>
+              <span><i style="display:inline-block;width:1.35rem;height:.7rem;border:2px dashed #0f766e;border-radius:5px"></i>Contained segment boundary</span>
+              <span><i style="display:inline-block;width:1.35rem;height:.7rem;border:1.5px dotted #0369a1;border-radius:5px;background:rgba(3,105,161,.05)"></i>Available service mesh</span>
+              <span style="color:#d97706">━━▶ Residual attacker route</span>
+              <span style="color:#0f766e">PROTECTED · Reachability removed</span>
+              <span style="color:#dc2626">━━▶ Blocked relationship</span>
+              <span style="color:#94a3b8">┄┄▶ Operational dependency</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
 with plan_tab:
     st.markdown("### Recommended response plan")

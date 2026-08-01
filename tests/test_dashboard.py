@@ -8,6 +8,21 @@ import pytest
 ROOT = Path(__file__).parents[1]
 
 
+def visible_network_summary(app: object) -> dict[str, int]:
+    markup = next(
+        markdown.value
+        for markdown in app.markdown
+        if 'class="cg-stat-grid"' in markdown.value
+    )
+    return {
+        label: int(value)
+        for value, label in re.findall(
+            r'class="cg-stat-value">(\d+)</span><span class="cg-stat-label">([^<]+)',
+            markup,
+        )
+    }
+
+
 def test_streamlit_dashboard_smoke() -> None:
     pytest.importorskip("streamlit")
     from streamlit.testing.v1 import AppTest
@@ -69,6 +84,12 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
         "Recommended response" in markdown.value for markdown in app.markdown
     )
     assert any(
+        "cg-sidebar-brand" in markdown.value for markdown in app.markdown
+    )
+    assert any(
+        "cg-stat-grid" in markdown.value for markdown in app.markdown
+    )
+    assert any(
         "Decision model documentation" in markdown.value
         for markdown in app.markdown
     )
@@ -84,6 +105,7 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
     assert "CONTAINED SEGMENT" in decision_graph_html
     assert "availability-mesh-overlay" in decision_graph_html
     assert "AVAILABLE MESH" in decision_graph_html
+    assert "network-interface-styles" in decision_graph_html
     compact_nodes = json.loads(
         re.search(
             r"nodes = new vis.DataSet\((\[.*?\])\);",
@@ -179,50 +201,28 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
         "Still operational",
         "Residual attack graph",
     ]
-    full_counts = {
-        metric.label: int(metric.value)
-        for metric in app.metric
-        if metric.label in {"Assets shown", "Relationships shown"}
-    }
+    full_counts = visible_network_summary(app)
 
     network_view.set_value("Contained / blocked")
     app = app.run(timeout=30)
     assert not app.exception
-    contained_counts = {
-        metric.label: int(metric.value)
-        for metric in app.metric
-        if metric.label in {"Assets shown", "Relationships shown"}
-    }
+    contained_counts = visible_network_summary(app)
     assert contained_counts["Assets shown"] < full_counts["Assets shown"]
     assert contained_counts["Relationships shown"] < full_counts["Relationships shown"]
-    assert any(
-        metric.label == "Contained assets" and int(metric.value) > 0
-        for metric in app.metric
-    )
-    assert any(
-        metric.label == "Available assets" and int(metric.value) > 0
-        for metric in app.metric
-    )
+    assert contained_counts["Contained assets"] > 0
+    assert contained_counts["Available assets"] > 0
 
     app.radio(key="network_view").set_value("Still operational")
     app = app.run(timeout=30)
     assert not app.exception
     assert app.radio(key="network_view").value == "Still operational"
-    operational_relationships = next(
-        int(metric.value)
-        for metric in app.metric
-        if metric.label == "Relationships shown"
-    )
+    operational_relationships = visible_network_summary(app)["Relationships shown"]
 
     app.radio(key="network_view").set_value("Residual attack graph")
     app = app.run(timeout=30)
     assert not app.exception
     assert app.radio(key="network_view").value == "Residual attack graph"
-    residual_relationships = next(
-        int(metric.value)
-        for metric in app.metric
-        if metric.label == "Relationships shown"
-    )
+    residual_relationships = visible_network_summary(app)["Relationships shown"]
     assert residual_relationships <= operational_relationships
     assert any(
         metric.label == "Expected newly reachable assets"
