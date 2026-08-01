@@ -1,0 +1,35 @@
+{
+  "scenario": {
+    "id": "cloud_privilege_escalation",
+    "name": "Cloud privilege escalation",
+    "description": "A phished contractor identity traverses federation and an over-privileged cloud role.",
+    "default_compromised": "contractor-account",
+    "expected_min_paths": 2,
+    "attack_theme": "identity compromise"
+  },
+  "nodes": [
+    {"id":"internet","name":"Public Internet","kind":"external","business_function":"External access","business_criticality":0,"data_sensitivity":0,"availability_requirement":0,"irreplaceability":0,"privilege_level":0,"exposure":5,"provider":"external"},
+    {"id":"contractor-account","name":"Contractor Identity","kind":"identity","business_function":"External engineering","business_criticality":2,"data_sensitivity":2,"availability_requirement":2,"irreplaceability":1,"privilege_level":2,"vulnerability_score":8.6,"exposure":5,"compromise_confidence":0.91,"status":"confirmed","provider":"SaaS"},
+    {"id":"identity-provider","name":"Workforce Identity","kind":"identity_service","business_function":"Authentication","business_criticality":5,"data_sensitivity":4,"availability_requirement":5,"irreplaceability":5,"privilege_level":5,"vulnerability_score":3.4,"exposure":4,"provider":"SaaS"},
+    {"id":"platform-role","name":"Platform Admin Role","kind":"identity","business_function":"Cloud operations","business_criticality":5,"data_sensitivity":4,"availability_requirement":4,"irreplaceability":3,"privilege_level":5,"vulnerability_score":0,"exposure":2,"provider":"AWS"},
+    {"id":"cloud-control","name":"Cloud Control Plane","kind":"orchestrator","business_function":"Cloud operations","business_criticality":5,"data_sensitivity":4,"availability_requirement":5,"irreplaceability":5,"privilege_level":5,"vulnerability_score":3.8,"exposure":3,"provider":"AWS"},
+    {"id":"analytics-job","name":"Analytics Function","kind":"compute","business_function":"Customer analytics","business_criticality":4,"data_sensitivity":4,"availability_requirement":3,"irreplaceability":2,"privilege_level":4,"vulnerability_score":6.9,"exposure":2,"provider":"AWS"},
+    {"id":"data-lake","name":"Customer Data Lake","kind":"storage","business_function":"Analytics data","business_criticality":5,"data_sensitivity":5,"availability_requirement":4,"irreplaceability":5,"privilege_level":4,"vulnerability_score":3.1,"exposure":1,"crown_jewel":true,"provider":"AWS"},
+    {"id":"analytics-db","name":"Analytics Database","kind":"database","business_function":"Customer analytics","business_criticality":5,"data_sensitivity":5,"availability_requirement":4,"irreplaceability":4,"privilege_level":4,"vulnerability_score":4.3,"exposure":1,"crown_jewel":true,"provider":"Supabase"},
+    {"id":"audit-logs","name":"Cloud Audit Logs","kind":"security_control","business_function":"Incident response","business_criticality":4,"data_sensitivity":4,"availability_requirement":5,"irreplaceability":5,"privilege_level":4,"vulnerability_score":2.0,"exposure":1,"provider":"AWS"},
+    {"id":"break-glass-role","name":"Break-glass Role","kind":"identity","business_function":"Emergency operations","business_criticality":5,"data_sensitivity":4,"availability_requirement":5,"irreplaceability":5,"privilege_level":5,"vulnerability_score":0,"exposure":1,"provider":"AWS"}
+  ],
+  "edges": [
+    {"source":"internet","target":"contractor-account","relationship":"can_connect_to","attack_probability":0.52,"blockable":false,"disruption_cost":5,"protocol":"Phishing","description":"External phishing exposure"},
+    {"source":"contractor-account","target":"identity-provider","relationship":"authenticates_to","attack_probability":0.89,"blockable":true,"disruption_cost":1,"protocol":"OIDC","description":"Disable the compromised identity and revoke sessions"},
+    {"source":"identity-provider","target":"platform-role","relationship":"trusts","attack_probability":0.72,"blockable":true,"disruption_cost":2,"protocol":"SAML","description":"Remove the contractor group from privileged federation"},
+    {"source":"platform-role","target":"cloud-control","relationship":"administers","attack_probability":0.91,"blockable":true,"disruption_cost":2,"protocol":"AWS API","description":"Revoke the active administrator role session"},
+    {"source":"cloud-control","target":"analytics-job","relationship":"controls","attack_probability":0.77,"blockable":true,"disruption_cost":3,"protocol":"AWS API","description":"Quarantine the affected function and execution role"},
+    {"source":"cloud-control","target":"data-lake","relationship":"administers","attack_probability":0.83,"blockable":true,"disruption_cost":3,"protocol":"AWS API","description":"Apply an explicit deny to the compromised principal"},
+    {"source":"analytics-job","target":"analytics-db","relationship":"can_connect_to","attack_probability":0.69,"blockable":true,"disruption_cost":3,"protocol":"PostgreSQL","description":"Rotate the analytics database credential"},
+    {"source":"analytics-job","target":"data-lake","relationship":"can_connect_to","attack_probability":0.74,"blockable":true,"disruption_cost":2,"protocol":"HTTPS","description":"Revoke the function's object-storage permissions"},
+    {"source":"cloud-control","target":"audit-logs","relationship":"controls","attack_probability":0.47,"blockable":true,"disruption_cost":5,"protocol":"AWS API","description":"Protect audit logs with a separate security account"},
+    {"source":"break-glass-role","target":"cloud-control","relationship":"administers","attack_probability":0.12,"blockable":false,"disruption_cost":5,"protocol":"AWS API","description":"Preserve independent emergency access"},
+    {"source":"analytics-job","target":"analytics-db","relationship":"depends_on","attack_probability":0,"blockable":false,"disruption_cost":4,"protocol":"logical","description":"Analytics data dependency"}
+  ]
+}

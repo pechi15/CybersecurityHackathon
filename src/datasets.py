@@ -15,12 +15,12 @@ def discover_datasets(data_root: str | Path) -> dict[str, Path]:
     """
     root = Path(data_root)
     scenario_directory = root / "scenarios"
-    paths = [
-        root / "sample_topology.json",
-        *sorted(scenario_directory.glob("*.json"))
+    scenario_paths = (
+        sorted(scenario_directory.glob("*.json"))
         if scenario_directory.exists()
-        else [],
-    ]
+        else []
+    )
+    paths = [root / "sample_topology.json", *scenario_paths]
     datasets: dict[str, Path] = {}
     scenario_ids: set[str] = set()
 
