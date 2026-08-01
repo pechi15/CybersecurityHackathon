@@ -76,6 +76,15 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
     assert "PROTECTED" in decision_graph_html
     assert "containment-boundary-overlay" in decision_graph_html
     assert "CONTAINED SEGMENT" in decision_graph_html
+    assert "availability-mesh-overlay" in decision_graph_html
+    assert "AVAILABLE MESH" in decision_graph_html
+    available_mesh_script = decision_graph_html.split(
+        '<script id="availability-mesh-overlay">',
+        maxsplit=1,
+    )[1].split("</script>", maxsplit=1)[0]
+    assert '"internet"' not in available_mesh_script
+    assert '"package-registry"' not in available_mesh_script
+    assert '"partner-network"' not in available_mesh_script
     documentation_sections = {
         "1. Directed graph, importance, and attacker movement",
         "2. Uncertain entry and delayed detection",
@@ -97,6 +106,20 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
     app = app.run(timeout=30)
     assert not app.exception
     assert "containment-boundary-overlay" in app.get("iframe")[0].proto.srcdoc
+
+    available_mesh = app.toggle(key="show_available_mesh")
+    assert available_mesh.value is True
+    available_mesh.set_value(False)
+    app = app.run(timeout=30)
+    assert not app.exception
+    graph_without_mesh = app.get("iframe")[0].proto.srcdoc
+    assert "availability-mesh-overlay" not in graph_without_mesh
+    assert "containment-boundary-overlay" in graph_without_mesh
+
+    app.toggle(key="show_available_mesh").set_value(True)
+    app = app.run(timeout=30)
+    assert not app.exception
+    assert "availability-mesh-overlay" in app.get("iframe")[0].proto.srcdoc
 
     network_view = app.radio(key="network_view")
     assert network_view.value == "Model decision"
@@ -124,6 +147,10 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
     assert contained_counts["Relationships shown"] < full_counts["Relationships shown"]
     assert any(
         metric.label == "Contained assets" and int(metric.value) > 0
+        for metric in app.metric
+    )
+    assert any(
+        metric.label == "Available assets" and int(metric.value) > 0
         for metric in app.metric
     )
 

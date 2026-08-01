@@ -1058,7 +1058,12 @@ def render_network(
             residual_exposure,
             contained,
         )
-        mesh_nodes = operational_nodes.intersection(visible_nodes)
+        managed_operational_nodes = {
+            node_id
+            for node_id in operational_nodes
+            if engine.assets[node_id].kind != "external"
+        }
+        mesh_nodes = managed_operational_nodes.intersection(visible_nodes)
         mesh_relationships = [
             edge
             for edge in operational_relationships
@@ -1440,7 +1445,7 @@ with graph_tab:
             f"{plan.operational_impact:.1f}",
         )
 
-    view_control, boundary_control = st.columns([3, 1])
+    view_control, boundary_control, mesh_control = st.columns([2.6, 1.15, 1.05])
     with view_control:
         network_view = st.radio(
             "Network view",
@@ -1460,6 +1465,16 @@ with graph_tab:
             help=(
                 "Enclose quarantined assets and connected assets whose modeled "
                 "attacker reachability falls to zero after the decision."
+            ),
+        )
+    with mesh_control:
+        show_available_mesh = st.toggle(
+            "Show available service mesh",
+            value=True,
+            key="show_available_mesh",
+            help=(
+                "Enclose managed, non-quarantined assets and connect them only through "
+                "relationships that remain available after containment."
             ),
         )
     view_descriptions = {
@@ -1487,14 +1502,23 @@ with graph_tab:
         residual_exposure,
         contained,
     )
-    view_summary = st.columns(4)
+    available_nodes = {
+        node_id
+        for node_id, node in engine.assets.items()
+        if node.kind != "external" and node_id not in plan.quarantined_nodes
+    }
+    view_summary = st.columns(5)
     view_summary[0].metric("Assets shown", len(visible_nodes))
     view_summary[1].metric("Relationships shown", len(visible_edges))
     view_summary[2].metric(
         "Contained assets",
         len(contained.intersection(visible_nodes)),
     )
-    view_summary[3].metric("Blocked routes", len(plan.cut_edges))
+    view_summary[3].metric(
+        "Available assets",
+        len(available_nodes.intersection(visible_nodes)),
+    )
+    view_summary[4].metric("Blocked routes", len(plan.cut_edges))
     st.caption(
         f"{view_descriptions[network_view]} Display filter only; the response plan is unchanged."
     )
@@ -1514,6 +1538,7 @@ with graph_tab:
           <span><i class="cg-dot" style="background:#ffffff;border:2px solid #b45309"></i>Crown jewel</span>
           <span><i class="cg-dot" style="background:#7c3aed;border-radius:2px"></i>Quarantined</span>
           <span><i style="display:inline-block;width:1.35rem;height:.7rem;border:2px dashed #0f766e;border-radius:5px"></i>Contained segment boundary</span>
+          <span><i style="display:inline-block;width:1.35rem;height:.7rem;border:1.5px dotted #0369a1;border-radius:5px;background:rgba(3,105,161,.05)"></i>Available service mesh</span>
           <span style="color:#d97706">━━▶ Residual attacker route</span>
           <span style="color:#0f766e">PROTECTED · Reachability removed</span>
           <span style="color:#dc2626">━━▶ Blocked relationship</span>
@@ -1533,6 +1558,7 @@ with graph_tab:
         residual_exposure,
         network_view,
         show_containment_boundary,
+        show_available_mesh,
     )
 
 with plan_tab:
@@ -2163,6 +2189,16 @@ $$
 $$
 
 This keeps quarantined assets inside the boundary and adds assets that were materially reachable before the decision but become unreachable afterward. Partially reduced residual routes stay outside it.
+
+Service availability is shown separately from attacker reachability. The optional blue mesh contains assets that are not quarantined and connects them through relationships that remain after the selected directed cuts:
+
+$$
+V_{avail}(d)=\{v\in V:\ \operatorname{kind}(v)\ne\mathrm{external}\}\setminus Q_d,
+\qquad
+E_{avail}(d)=\{(u,v)\in E:\ u,v\in V_{avail}(d),\ (u,v)\notin K_d\}.
+$$
+
+Each connected component of the undirected projection of $(V_{avail},E_{avail})$ is drawn as its own available mesh, while the underlying arrows remain directed. A protected asset may therefore appear in the available mesh: it is functioning operationally even though the attacker can no longer reach it.
             """
         )
 
