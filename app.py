@@ -413,7 +413,7 @@ def wrap_node_label(value: str, width: int = 18, max_lines: int = 3) -> str:
 
 
 def directed_levels(engine: ContainmentGraph) -> dict[str, int]:
-    """Assign stable left-to-right levels, collapsing cycles before layering."""
+    """Assign compact left-to-right levels, collapsing cycles before layering."""
     attack_graph = engine.attack_graph()
     if not attack_graph:
         return {}
@@ -423,6 +423,32 @@ def directed_levels(engine: ContainmentGraph) -> dict[str, int]:
         for component in generation:
             for node_id in condensed.nodes[component]["members"]:
                 levels[str(node_id)] = level
+
+    # Observability-only sinks are absent from the attack graph. Leaving them
+    # at level zero sends telemetry lines back across the entire topology.
+    for node_id in sorted(engine.assets):
+        if attack_graph.degree(node_id) != 0:
+            continue
+        incoming_sources = [
+            edge.source
+            for edge in engine.relationships
+            if edge.target == node_id and edge.source != node_id
+        ]
+        if incoming_sources:
+            levels[node_id] = 1 + max(
+                levels.get(source, 0)
+                for source in incoming_sources
+            )
+
+    # Long attack chains remain directional but are compacted into at most
+    # nine visual columns so the initial fitted view remains readable.
+    largest_level = max(levels.values(), default=0)
+    maximum_display_level = 8
+    if largest_level > maximum_display_level:
+        levels = {
+            node_id: round(level * maximum_display_level / largest_level)
+            for node_id, level in levels.items()
+        }
     return levels
 
 
@@ -517,6 +543,48 @@ def visible_segment_components(
         for component in nx.connected_components(component_graph)
     ]
     return sorted(components, key=lambda component: (-len(component), component))
+
+
+def segment_backbone_edges(
+    components: list[list[str]],
+    relationships: list[Any],
+    levels: dict[str, int],
+) -> list[tuple[str, str]]:
+    """Return a low-crossing spanning backbone for a visual availability mesh."""
+    relationships_by_pair: dict[tuple[str, str], tuple[int, str, str]] = {}
+    for edge in sorted(
+        relationships,
+        key=lambda item: (item.source, item.target, item.relationship),
+    ):
+        pair = tuple(sorted((edge.source, edge.target)))
+        level_span = abs(levels.get(edge.source, 0) - levels.get(edge.target, 0))
+        backward_penalty = int(
+            levels.get(edge.target, 0) <= levels.get(edge.source, 0)
+        )
+        candidate = (level_span + backward_penalty, edge.source, edge.target)
+        current = relationships_by_pair.get(pair)
+        if current is None or candidate < current:
+            relationships_by_pair[pair] = candidate
+
+    backbone: set[tuple[str, str]] = set()
+    for component in components:
+        component_nodes = set(component)
+        component_graph = nx.Graph()
+        component_graph.add_nodes_from(component_nodes)
+        for pair, (weight, source, target) in sorted(relationships_by_pair.items()):
+            if source not in component_nodes or target not in component_nodes:
+                continue
+            component_graph.add_edge(
+                source,
+                target,
+                weight=weight,
+            )
+        spanning_tree = nx.minimum_spanning_tree(component_graph, weight="weight")
+        backbone.update(
+            tuple(sorted((str(source), str(target))))
+            for source, target in spanning_tree.edges()
+        )
+    return sorted(backbone)
 
 
 def containment_boundary_overlay(
@@ -769,6 +837,7 @@ def render_network(
     view_mode: str = "Model decision",
     show_containment_boundary: bool = True,
     show_available_mesh: bool = True,
+    show_full_annotations: bool = False,
 ) -> None:
     importance = engine.importance_scores()
     risk = engine.risk_scores()
@@ -806,8 +875,9 @@ def render_network(
         and action.source is not None
         and action.target is not None
     }
+    graph_height = min(960, max(740, 620 + len(visible_nodes) * 8))
     network = Network(
-        height="700px",
+        height=f"{graph_height - 20}px",
         width="100%",
         bgcolor="#ffffff",
         font_color="#172033",
@@ -851,12 +921,12 @@ def render_network(
             status_lines.append(
                 f"D{node_action_number[node.id]} · QUARANTINE"
             )
-        elif residual_reach >= 0.05:
-            status_lines.append(f"RESIDUAL {residual_reach:.0%}")
         elif is_protected:
             status_lines.append("PROTECTED")
         elif reachability_removed >= 0.05:
             status_lines.append(f"REACH REDUCED {reachability_removed:.0%}")
+        elif show_full_annotations and residual_reach >= 0.05:
+            status_lines.append(f"RESIDUAL {residual_reach:.0%}")
         if node.crown_jewel:
             status_lines.append("CROWN JEWEL")
         display_label = wrap_node_label(node.name)
@@ -939,32 +1009,33 @@ def render_network(
                 f"Effective move: {transition.transition_probability:.1%}<br>"
                 f"Residual route likelihood: {residual_route_probability:.1%}"
             )
-            width = max(
-                1 + transition.transition_probability * 6,
-                1 + residual_route_probability * 5,
-            )
-            color = (
-                "#dc2626"
-                if is_cut
-                else "#7c3aed"
-                if is_quarantine_boundary
-                else "#d97706"
-                if residual_route_probability > 1e-9
-                else "#c65d18"
-            )
+            if is_cut:
+                width = 3.2
+                color = "#dc2626"
+            elif is_quarantine_boundary:
+                width = 2.2
+                color = "#7c3aed"
+            elif residual_route_probability > 1e-9:
+                width = 1.2 + residual_route_probability * 4.5
+                color = "#d97706"
+            else:
+                width = 0.8
+                color = "#cbd5e1"
         else:
             residual_route_probability = 0.0
             detail = "operational dependency"
-            width = 1
-            color = "#7c3aed" if is_quarantine_boundary else "#94a3b8"
+            width = 1.8 if is_quarantine_boundary else 0.7
+            color = "#7c3aed" if is_quarantine_boundary else "#d8e0ea"
         if is_cut:
             detail += "<br>Status: proposed directed block"
         elif is_quarantine_boundary:
             detail += "<br>Status: removed by asset quarantine"
-        edge_text = relationship_label(edge.relationship)
+        edge_text = relationship_label(edge.relationship) if show_full_annotations else ""
         if is_cut:
-            edge_text = f"D{edge_action_number[pair]} · BLOCK · {edge_text}"
-        elif is_quarantine_boundary:
+            edge_text = f"D{edge_action_number[pair]} · BLOCK"
+            if show_full_annotations:
+                edge_text += f" · {relationship_label(edge.relationship)}"
+        elif is_quarantine_boundary and show_full_annotations:
             edge_text = f"ISOLATE · {edge_text}"
         if pair_counts[pair] > 1:
             smooth = {
@@ -990,10 +1061,21 @@ def render_network(
             color=color,
             width=width,
             dashes=is_cut or is_quarantine_boundary or transition is None,
-            arrows={"to": {"enabled": True, "scaleFactor": 0.72}},
+            arrows={
+                "to": {
+                    "enabled": True,
+                    "scaleFactor": (
+                        0.72
+                        if is_cut
+                        or is_quarantine_boundary
+                        or residual_route_probability > 1e-9
+                        else 0.48
+                    ),
+                }
+            },
             smooth=smooth,
             font={
-                "size": 9,
+                "size": 8,
                 "face": "Arial, system-ui, sans-serif",
                 "color": (
                     "#991b1b"
@@ -1020,22 +1102,24 @@ def render_network(
                         "enabled": True,
                         "direction": "LR",
                         "sortMethod": "directed",
-                        "levelSeparation": 220,
-                        "nodeSpacing": 155,
-                        "treeSpacing": 210,
+                        "levelSeparation": 245,
+                        "nodeSpacing": 175,
+                        "treeSpacing": 230,
                         "blockShifting": True,
                         "edgeMinimization": True,
                         "parentCentralization": True,
+                        "shakeTowards": "roots",
                     }
                 },
                 "interaction": {
                     "hover": True,
                     "tooltipDelay": 100,
-                    "navigationButtons": False,
+                    "navigationButtons": True,
                     "keyboard": True,
                     "dragNodes": True,
                     "dragView": True,
                     "zoomView": True,
+                    "hideEdgesOnDrag": True,
                 },
                 "nodes": {
                     "chosen": True,
@@ -1075,11 +1159,10 @@ def render_network(
             visible_nodes,
             mesh_relationships,
         )
-        mesh_edges = sorted(
-            {
-                (edge.source, edge.target)
-                for edge in mesh_relationships
-            }
+        mesh_edges = segment_backbone_edges(
+            mesh_components,
+            mesh_relationships,
+            levels,
         )
         network_html = availability_mesh_overlay(
             network_html,
@@ -1093,7 +1176,7 @@ def render_network(
             visible_nodes,
         )
         network_html = containment_boundary_overlay(network_html, components)
-    st.iframe(network_html, height=720)
+    st.iframe(network_html, height=graph_height)
 
 
 def triage_runtime(engine: ContainmentGraph, selected: str) -> tuple[TriageAgent, str]:
@@ -1445,18 +1528,17 @@ with graph_tab:
             f"{plan.operational_impact:.1f}",
         )
 
-    view_control, boundary_control, mesh_control = st.columns([2.6, 1.15, 1.05])
-    with view_control:
-        network_view = st.radio(
-            "Network view",
-            NETWORK_VIEW_OPTIONS,
-            horizontal=True,
-            key="network_view",
-            help=(
-                "Filter the visualization using the selected response plan. "
-                "This does not change or recalculate the recommendation."
-            ),
-        )
+    network_view = st.radio(
+        "Network view",
+        NETWORK_VIEW_OPTIONS,
+        horizontal=True,
+        key="network_view",
+        help=(
+            "Filter the visualization using the selected response plan. "
+            "This does not change or recalculate the recommendation."
+        ),
+    )
+    boundary_control, mesh_control, annotation_control = st.columns(3)
     with boundary_control:
         show_containment_boundary = st.toggle(
             "Show contained segment boundary",
@@ -1475,6 +1557,16 @@ with graph_tab:
             help=(
                 "Enclose managed, non-quarantined assets and connect them only through "
                 "relationships that remain available after containment."
+            ),
+        )
+    with annotation_control:
+        show_full_annotations = st.toggle(
+            "Show full graph annotations",
+            value=False,
+            key="show_full_graph_annotations",
+            help=(
+                "Show every relationship label and residual node percentage. "
+                "Leave off for the compact decision-focused view."
             ),
         )
     view_descriptions = {
@@ -1520,7 +1612,8 @@ with graph_tab:
     )
     view_summary[4].metric("Blocked routes", len(plan.cut_edges))
     st.caption(
-        f"{view_descriptions[network_view]} Display filter only; the response plan is unchanged."
+        f"{view_descriptions[network_view]} Display filter only; the response plan is unchanged. "
+        "Hover for relationship and probability detail; drag to pan and use the graph controls to zoom or fit."
     )
     st.markdown(
         """
@@ -1559,6 +1652,7 @@ with graph_tab:
         network_view,
         show_containment_boundary,
         show_available_mesh,
+        show_full_annotations,
     )
 
 with plan_tab:

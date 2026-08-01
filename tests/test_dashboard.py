@@ -1,3 +1,5 @@
+import json
+import re
 from pathlib import Path
 
 import pytest
@@ -78,6 +80,31 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
     assert "CONTAINED SEGMENT" in decision_graph_html
     assert "availability-mesh-overlay" in decision_graph_html
     assert "AVAILABLE MESH" in decision_graph_html
+    compact_nodes = json.loads(
+        re.search(
+            r"nodes = new vis.DataSet\((\[.*?\])\);",
+            decision_graph_html,
+            re.S,
+        ).group(1)
+    )
+    compact_edges = json.loads(
+        re.search(
+            r"edges = new vis.DataSet\((\[.*?\])\);",
+            decision_graph_html,
+            re.S,
+        ).group(1)
+    )
+    mesh_edges = json.loads(
+        re.search(
+            r"const availableMeshEdges = (\[.*?\]);",
+            decision_graph_html,
+            re.S,
+        ).group(1)
+    )
+    assert len({node["level"] for node in compact_nodes}) <= 9
+    assert sum(bool(edge.get("label")) for edge in compact_edges) <= 4
+    assert not any("\nRESIDUAL " in node["label"] for node in compact_nodes)
+    assert len(mesh_edges) < len(compact_edges) / 2
     available_mesh_script = decision_graph_html.split(
         '<script id="availability-mesh-overlay">',
         maxsplit=1,
@@ -120,6 +147,25 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
     app = app.run(timeout=30)
     assert not app.exception
     assert "availability-mesh-overlay" in app.get("iframe")[0].proto.srcdoc
+
+    full_annotations = app.toggle(key="show_full_graph_annotations")
+    assert full_annotations.value is False
+    full_annotations.set_value(True)
+    app = app.run(timeout=30)
+    assert not app.exception
+    annotated_graph_html = app.get("iframe")[0].proto.srcdoc
+    annotated_edges = json.loads(
+        re.search(
+            r"edges = new vis.DataSet\((\[.*?\])\);",
+            annotated_graph_html,
+            re.S,
+        ).group(1)
+    )
+    assert sum(bool(edge.get("label")) for edge in annotated_edges) > 50
+
+    app.toggle(key="show_full_graph_annotations").set_value(False)
+    app = app.run(timeout=30)
+    assert not app.exception
 
     network_view = app.radio(key="network_view")
     assert network_view.value == "Model decision"
