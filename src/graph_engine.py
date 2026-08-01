@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -35,9 +36,15 @@ ATTACK_RELATIONSHIPS = {
 class ContainmentGraph:
     """A typed infrastructure graph with explainable scoring."""
 
-    def __init__(self, nodes: Iterable[AssetNode], edges: Iterable[Relationship]):
+    def __init__(
+        self,
+        nodes: Iterable[AssetNode],
+        edges: Iterable[Relationship],
+        metadata: dict[str, Any] | None = None,
+    ):
         self.assets = {node.id: node for node in nodes}
         self.relationships = list(edges)
+        self.metadata = dict(metadata or {})
         # The same pair can have several meanings (for example, both a
         # database connection and an operational dependency).
         self.graph = nx.MultiDiGraph()
@@ -54,11 +61,19 @@ class ContainmentGraph:
         return cls(
             (AssetNode.from_dict(item) for item in payload["nodes"]),
             (Relationship.from_dict(item) for item in payload["edges"]),
+            metadata=payload.get("scenario"),
         )
 
     @classmethod
     def from_json(cls, path: str | Path) -> "ContainmentGraph":
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scenario": self.metadata,
+            "nodes": [asdict(node) for node in self.assets.values()],
+            "edges": [asdict(edge) for edge in self.relationships],
+        }
 
     def dependency_influence(self) -> dict[str, float]:
         """Return a 0-5 structural influence score.

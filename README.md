@@ -26,6 +26,39 @@ streamlit run app.py
 
 The default incident starts at the suspected developer workstation. Hover over nodes and edges, inspect paths to crown jewels, then compare candidate containment actions.
 
+### Included debug datasets
+
+Use the **Incident dataset** selector in the sidebar to replay:
+
+- Cross-cloud developer and CI/CD compromise
+- Branch-office ransomware propagation
+- Malicious open-source dependency / software supply chain compromise
+- Cloud identity and privilege escalation
+
+The **Dataset debug** tab exposes raw relationships, expected path counts, blast-radius output, and a JSON download. Add another scenario by copying the same `scenario`, `nodes`, and `edges` structure under `data/scenarios/`.
+
+## Supabase setup
+
+The local datasets work without Supabase. To enable persistence:
+
+1. Create a Supabase project.
+2. Open its SQL editor and run `supabase/schema.sql` on a fresh project.
+3. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`.
+4. Add the project URL and a backend **secret key** (`sb_secret_...`). Never commit, paste into the browser, or send this key over chat.
+5. Restart Streamlit and open the **Supabase** tab to upload the selected scenario.
+
+You can also use environment variables:
+
+```powershell
+$env:SUPABASE_URL="https://YOUR_PROJECT_REF.supabase.co"
+$env:SUPABASE_SECRET_KEY="sb_secret_REPLACE_ME"
+python scripts/supabase_sync.py list
+python scripts/supabase_sync.py push data/scenarios/ransomware_branch_office.json
+python scripts/supabase_sync.py pull ransomware_branch_office downloaded.json
+```
+
+The integration deliberately uses a backend secret key and denies `anon` and `authenticated` access in the starter schema. The key stays in the Python process and Supabase's secret/service role bypasses Row Level Security, so it must never be exposed to frontend code.
+
 ## Importance rubric
 
 | Factor | Weight | Scale |
@@ -91,10 +124,13 @@ Use `--temperature 2` to flatten the transition distribution or a value below `1
 ```text
 app.py                         Streamlit graph and incident UI
 data/sample_topology.json      Cross-cloud example topology
+data/scenarios/                Replayable incident datasets
 src/models.py                  Validated asset and relationship models
 src/graph_engine.py            Scoring, attack paths, blast radius, actions
+src/supabase_store.py          Supabase graph persistence adapter
 graph_agent/                   Teammate's softmax probability engine and CLI
 supabase/schema.sql            Optional persistence schema
+scripts/supabase_sync.py       Supabase push/list/pull CLI
 tests/                         Tests for both engines
 ```
 

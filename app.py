@@ -1,11 +1,18 @@
 """Streamlit dashboard for the graph containment MVP."""
 
+import json
+import os
 from pathlib import Path
 
 import streamlit as st
 from pyvis.network import Network
 
 from src import ContainmentGraph
+from src.datasets import discover_datasets
+from src.supabase_store import (
+    SupabaseConfigurationError,
+    SupabaseGraphStore,
+)
 
 
 ROOT = Path(__file__).parent
@@ -22,18 +29,41 @@ KIND_COLORS = {
     "database": "#eab308",
     "storage": "#facc15",
     "security_control": "#14b8a6",
+    "software_package": "#f472b6",
 }
 
 
-@st.cache_resource
-def load_graph() -> ContainmentGraph:
-    return ContainmentGraph.from_json(ROOT / "data" / "sample_topology.json")
+def app_configuration() -> dict[str, str]:
+    keys = (
+        "SUPABASE_URL",
+        "SUPABASE_SECRET_KEY",
+        "SUPABASE_KEY",
+        "SUPABASE_SERVICE_ROLE_KEY",
+    )
+    values = {key: os.environ.get(key, "") for key in keys}
+    try:
+        for key in keys:
+            if st.secrets.get(key):
+                values[key] = str(st.secrets[key])
+    except FileNotFoundError:
+        pass
+    return values
+
+
+def configured_store() -> SupabaseGraphStore:
+    return SupabaseGraphStore.from_environment(app_configuration())
 
 
 def render_network(engine: ContainmentGraph, selected: str) -> None:
     importance = engine.importance_scores()
     risk = engine.risk_scores()
-    network = Network(height="620px", width="100%", bgcolor="#07111f", font_color="#e2e8f0", directed=True)
+    network = Network(
+        height="620px",
+        width="100%",
+        bgcolor="#07111f",
+        font_color="#e2e8f0",
+        directed=True,
+    )
     network.barnes_hut(gravity=-3800, central_gravity=0.25, spring_length=170)
 
     for node in engine.assets.values():
@@ -64,25 +94,59 @@ def render_network(engine: ContainmentGraph, selected: str) -> None:
             width=1 + edge.attack_probability * 3,
             dashes=edge.attack_probability == 0,
         )
-    network.set_options('{"interaction":{"hover":true,"navigationButtons":true},"physics":{"stabilization":{"iterations":150}}}')
+    network.set_options(
+        '{"interaction":{"hover":true,"navigationButtons":true},'
+        '"physics":{"stabilization":{"iterations":150}}}'
+    )
     st.iframe(network.generate_html(), height=640)
 
 
 st.set_page_config(page_title="Containment Graph", page_icon="🛡️", layout="wide")
-engine = load_graph()
-
 st.title("Containment Graph")
 st.caption("Explainable asset importance, attack paths, and low-disruption containment")
 
+source = st.sidebar.radio("Graph source", ["Local datasets", "Supabase"])
+store: SupabaseGraphStore | None = None
+
+if source == "Local datasets":
+    catalog = discover_datasets(ROOT / "data")
+    dataset_name = st.sidebar.selectbox("Incident dataset", list(catalog))
+    engine = ContainmentGraph.from_json(catalog[dataset_name])
+else:
+    try:
+        store = configured_store()
+        remote_scenarios = store.list_scenarios()
+    except (SupabaseConfigurationError, Exception) as exc:
+        st.sidebar.error(f"Supabase is unavailable: {exc}")
+        st.info(
+            "Configure `SUPABASE_URL` and `SUPABASE_SECRET_KEY`, then run "
+            "`supabase/schema.sql` in the Supabase SQL editor."
+        )
+        st.stop()
+    if not remote_scenarios:
+        st.sidebar.warning("No scenarios are stored in Supabase yet.")
+        st.stop()
+    remote_by_name = {row["name"]: row["id"] for row in remote_scenarios}
+    dataset_name = st.sidebar.selectbox("Supabase scenario", list(remote_by_name))
+    engine = store.load_graph(remote_by_name[dataset_name])
+
+st.sidebar.caption(engine.metadata.get("description", ""))
 candidate_nodes = [node for node in engine.assets.values() if node.kind != "external"]
-default_index = next(index for index, node in enumerate(candidate_nodes) if node.id == "dev-workstation")
+default_id = engine.metadata.get("default_compromised")
+default_index = next(
+    (index for index, node in enumerate(candidate_nodes) if node.id == default_id),
+    0,
+)
 selected = st.sidebar.selectbox(
     "Suspected or compromised node",
     candidate_nodes,
     index=default_index,
     format_func=lambda node: f"{node.name} · {node.status}",
 ).id
-st.sidebar.markdown("**Legend**  \n🔴 Incident origin  \n🟡 Crown jewel  \nOrange edge: higher propagation probability")
+st.sidebar.markdown(
+    "**Legend**  \n🔴 Incident origin  \n🟡 Crown jewel  \n"
+    "Orange edge: higher propagation probability"
+)
 
 blast = engine.cyber_blast_radius(selected)
 paths = engine.incident_paths(selected)
@@ -96,8 +160,22 @@ metric_columns[1].metric("Selected risk", f"{risk[selected]:.1f}/100")
 metric_columns[2].metric("Reachable assets", len(blast["reachable_nodes"]))
 metric_columns[3].metric("Paths to crown jewels", len(paths))
 
-graph_tab, incident_tab, inventory_tab, rubric_tab = st.tabs(
-    ["Graph", "Incident paths", "Asset inventory", "Importance rubric"]
+(
+    graph_tab,
+    incident_tab,
+    inventory_tab,
+    debug_tab,
+    supabase_tab,
+    rubric_tab,
+) = st.tabs(
+    [
+        "Graph",
+        "Incident paths",
+        "Asset inventory",
+        "Dataset debug",
+        "Supabase",
+        "Importance rubric",
+    ]
 )
 
 with graph_tab:
@@ -108,13 +186,20 @@ with incident_tab:
         st.success("No modeled attack path reaches a crown jewel from this node.")
     else:
         st.error(
-            f"{len(paths)} modeled path(s) reach {len(blast['reachable_crown_jewels'])} crown jewel(s)."
+            f"{len(paths)} modeled path(s) reach "
+            f"{len(blast['reachable_crown_jewels'])} crown jewel(s)."
         )
         st.markdown("#### Dangerous paths")
         for path in paths:
-            st.code("  →  ".join(engine.assets[node_id].name for node_id in path), language=None)
+            st.code(
+                "  →  ".join(engine.assets[node_id].name for node_id in path),
+                language=None,
+            )
         st.markdown("#### Candidate containment actions")
-        st.caption("Ranked by dangerous-path coverage and protected importance per disruption cost. Human approval is required.")
+        st.caption(
+            "Ranked by dangerous-path coverage and protected importance per disruption cost. "
+            "Human approval is required."
+        )
         st.dataframe(actions, width="stretch", hide_index=True)
 
 with inventory_tab:
@@ -123,6 +208,73 @@ with inventory_tab:
         width="stretch",
         hide_index=True,
     )
+
+with debug_tab:
+    expected_paths = int(engine.metadata.get("expected_min_paths", 0))
+    debug_status = len(paths) >= expected_paths if selected == default_id else None
+    st.json(
+        {
+            "scenario": engine.metadata,
+            "selected_node": selected,
+            "expected_min_paths_for_default": expected_paths,
+            "actual_paths": len(paths),
+            "default_scenario_check_passed": debug_status,
+            "blast_radius": blast,
+        }
+    )
+    st.markdown("#### Raw relationships")
+    st.dataframe(
+        [
+            {
+                "source": edge.source,
+                "target": edge.target,
+                "type": edge.relationship,
+                "attack_probability": edge.attack_probability,
+                "blockable": edge.blockable,
+                "disruption_cost": edge.disruption_cost,
+            }
+            for edge in engine.relationships
+        ],
+        width="stretch",
+        hide_index=True,
+    )
+    st.download_button(
+        "Download current graph JSON",
+        data=json.dumps(engine.to_dict(), indent=2),
+        file_name=f"{engine.metadata.get('id', 'scenario')}.json",
+        mime="application/json",
+    )
+
+with supabase_tab:
+    st.markdown("#### Supabase persistence")
+    st.caption(
+        "The Python backend uses a secret key; it is never sent to the browser or stored in the dataset."
+    )
+    try:
+        store = store or configured_store()
+    except SupabaseConfigurationError:
+        st.info(
+            "Not configured. Add `SUPABASE_URL` and `SUPABASE_SECRET_KEY` to "
+            "`.streamlit/secrets.toml` or your environment."
+        )
+    else:
+        st.success("Supabase credentials are configured.")
+        if st.button(
+            "Replace this scenario in Supabase",
+            help="Deletes and recreates rows only for this scenario ID.",
+        ):
+            try:
+                result = store.replace_graph(engine)
+                st.success(
+                    f"Stored {result['assets']} assets and "
+                    f"{result['relationships']} relationships."
+                )
+            except Exception as exc:
+                st.error(f"Supabase write failed: {exc}")
+        try:
+            st.dataframe(store.list_scenarios(), width="stretch", hide_index=True)
+        except Exception as exc:
+            st.error(f"Could not list scenarios: {exc}")
 
 with rubric_tab:
     st.markdown(
