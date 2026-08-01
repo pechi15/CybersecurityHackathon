@@ -4,9 +4,53 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any
+from typing import Any, Mapping
+from uuid import UUID
 
 from .triage import IncidentCase
+
+
+_FORBIDDEN_PAYLOAD_KEYS = frozenset(
+    {
+        "access_token",
+        "refresh_token",
+        "password",
+        "secret",
+        "credential",
+        "private_key",
+        "authorization",
+        "raw_log",
+        "raw_payload",
+        "malware",
+    }
+)
+
+
+def _reject_sensitive_payload(value: Any, path: str = "payload") -> None:
+    if isinstance(value, Mapping):
+        for key, child in value.items():
+            normalized = str(key).strip().lower()
+            if normalized in _FORBIDDEN_PAYLOAD_KEYS:
+                raise ValueError(f"{path} contains prohibited field {key!r}")
+            _reject_sensitive_payload(child, f"{path}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, child in enumerate(value):
+            _reject_sensitive_payload(child, f"{path}[{index}]")
+
+
+def _authenticated_approver_id(proposal: Any) -> str | None:
+    if not proposal.approval_authenticated:
+        if proposal.approved_by is not None or proposal.status.value != "proposed":
+            raise ValueError(
+                "non-proposed states require an authenticated Supabase approval"
+            )
+        return None
+    try:
+        return str(UUID(str(proposal.approved_by)))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise ValueError(
+            "authenticated proposal approval requires a Supabase user UUID"
+        ) from exc
 
 
 def _iso(value: Any) -> str:
@@ -14,13 +58,18 @@ def _iso(value: Any) -> str:
 
 
 class SupabaseTriageStore:
-    """Persist case state without uploading raw evidence or credentials."""
+    """Persist redacted case state inside one Supabase workspace.
+
+    The supplied client is a trusted server-side client. Browser clients should
+    use Supabase Auth and the schema's RLS policies; proposal approval must go
+    through ``approve_triage_proposal`` rather than this adapter.
+    """
 
     def __init__(self, client: Any, workspace_id: str):
         if not str(workspace_id).strip():
-            raise ValueError("workspace_id is required")
+            raise ValueError("workspace_id must not be empty")
         self.client = client
-        self.workspace_id = str(workspace_id)
+        self.workspace_id = str(workspace_id).strip()
 
     def save_case(self, incident: IncidentCase) -> dict[str, int | str]:
         scenario_id = str(incident.graph.metadata.get("id", "")).strip()
@@ -43,9 +92,20 @@ class SupabaseTriageStore:
                 ],
                 "evidence_preserved": incident.evidence_preserved,
                 "containment_verified": incident.containment_verified,
+                "containment_verification_evidence": list(
+                    incident.containment_verification_evidence
+                ),
                 "evidence_checkpoint_uri": incident.evidence_checkpoint_uri,
                 "evidence_checkpoint_sha256": incident.evidence_checkpoint_sha256,
                 "graph_snapshot_at": _iso(incident.graph_snapshot_at),
+                "graph_revision": incident.graph_revision,
+                "graph_snapshot_sha256": incident.graph_snapshot_sha256,
+                "active_cut_edges": [
+                    list(edge) for edge in sorted(incident.active_cut_edges)
+                ],
+                "active_quarantined_nodes": sorted(
+                    incident.active_quarantined_nodes
+                ),
                 "simulation_only": incident.simulation_only,
                 "expected_loss": (
                     incident.latest_assessment.expected_loss
@@ -62,7 +122,7 @@ class SupabaseTriageStore:
         ).execute()
 
         observation_rows = [
-            self._observation_row(item, self.workspace_id)
+            self._scoped(self._observation_row(item))
             for item in incident.observations
         ]
         if observation_rows:
@@ -71,14 +131,19 @@ class SupabaseTriageStore:
                 on_conflict="workspace_id,incident_id,id",
             ).execute()
 
-        knowledge_rows = self._knowledge_rows(incident)
+        knowledge_rows = [
+            self._scoped(item) for item in self._knowledge_rows(incident)
+        ]
         if knowledge_rows:
             self.client.table("triage_knowledge_items").upsert(
                 knowledge_rows,
                 on_conflict="workspace_id,incident_id,id",
             ).execute()
 
-        proposal_rows = [self._proposal_row(item) for item in incident.proposals.values()]
+        proposal_rows = [
+            self._scoped(self._proposal_row(item))
+            for item in incident.proposals.values()
+        ]
         if proposal_rows:
             self.client.table("triage_action_proposals").upsert(
                 proposal_rows,
@@ -86,14 +151,14 @@ class SupabaseTriageStore:
             ).execute()
 
         if incident.latest_assessment is not None:
-            snapshot = self._belief_snapshot_row(incident)
+            snapshot = self._scoped(self._belief_snapshot_row(incident))
             self.client.table("triage_belief_snapshots").upsert(
                 snapshot,
                 on_conflict="workspace_id,incident_id,id",
             ).execute()
 
         event_rows = [
-            self._action_event_row(self.workspace_id, incident.id, index, event)
+            self._scoped(self._action_event_row(incident.id, index, event))
             for index, event in enumerate(incident.action_events)
         ]
         if event_rows:
@@ -103,6 +168,7 @@ class SupabaseTriageStore:
                 ignore_duplicates=True,
             ).execute()
         return {
+            "workspace_id": self.workspace_id,
             "incident_id": incident.id,
             "observations": len(observation_rows),
             "knowledge_items": len(knowledge_rows),
@@ -110,10 +176,43 @@ class SupabaseTriageStore:
             "action_events": len(event_rows),
         }
 
+    def enqueue_analysis_job(
+        self,
+        incident_id: str,
+        job_type: str,
+        payload: Mapping[str, Any],
+        idempotency_key: str,
+    ) -> Any:
+        """Enqueue a bounded, redacted analysis job through the service RPC."""
+        if not incident_id.strip():
+            raise ValueError("incident_id must not be empty")
+        if not job_type.strip():
+            raise ValueError("job_type must not be empty")
+        if not idempotency_key.strip():
+            raise ValueError("idempotency_key must not be empty")
+        _reject_sensitive_payload(payload)
+        normalized = json.loads(json.dumps(payload, sort_keys=True, default=str))
+        encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":"))
+        payload_sha256 = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        response = self.client.rpc(
+            "enqueue_triage_job",
+            {
+                "p_workspace_id": self.workspace_id,
+                "p_incident_id": incident_id,
+                "p_job_type": job_type,
+                "p_payload": normalized,
+                "p_payload_sha256": payload_sha256,
+                "p_idempotency_key": idempotency_key,
+            },
+        ).execute()
+        return response.data
+
+    def _scoped(self, row: dict[str, Any]) -> dict[str, Any]:
+        return {"workspace_id": self.workspace_id, **row}
+
     @staticmethod
-    def _observation_row(observation: Any, workspace_id: str) -> dict[str, Any]:
+    def _observation_row(observation: Any) -> dict[str, Any]:
         return {
-            "workspace_id": workspace_id,
             "incident_id": observation.incident_id,
             "id": observation.id,
             "observed_at": _iso(observation.observed_at),
@@ -141,7 +240,6 @@ class SupabaseTriageStore:
         }
         return [
             {
-                "workspace_id": self.workspace_id,
                 "incident_id": incident.id,
                 "id": item.id,
                 "kind": item.kind.value,
@@ -158,9 +256,10 @@ class SupabaseTriageStore:
             for item in incident.knowledge_items
         ]
 
-    def _proposal_row(self, proposal: Any) -> dict[str, Any]:
+    @staticmethod
+    def _proposal_row(proposal: Any) -> dict[str, Any]:
+        approver_id = _authenticated_approver_id(proposal)
         return {
-            "workspace_id": self.workspace_id,
             "incident_id": proposal.incident_id,
             "id": proposal.id,
             "action_type": proposal.action_type,
@@ -183,7 +282,7 @@ class SupabaseTriageStore:
             "required_approval": proposal.required_approval,
             "idempotency_key": proposal.idempotency_key,
             "status": proposal.status.value,
-            "approved_by": proposal.approved_by,
+            "approved_by": approver_id,
             "supporting_evidence": list(proposal.supporting_evidence),
             "contradicting_evidence": list(proposal.contradicting_evidence),
             "uncertainty_width": proposal.uncertainty_width,
@@ -191,7 +290,7 @@ class SupabaseTriageStore:
             "calibration_status": proposal.calibration_status.value,
             "utility": proposal.utility,
             "disruptive": proposal.disruptive,
-            "approval_authenticated": proposal.approval_authenticated,
+            "approval_authenticated": approver_id is not None,
         }
 
     def _belief_snapshot_row(self, incident: IncidentCase) -> dict[str, Any]:
@@ -218,7 +317,6 @@ class SupabaseTriageStore:
         )
         snapshot_id = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
         return {
-            "workspace_id": self.workspace_id,
             "incident_id": incident.id,
             "id": snapshot_id,
             "phase": incident.phase.value,
@@ -252,7 +350,6 @@ class SupabaseTriageStore:
 
     @staticmethod
     def _action_event_row(
-        workspace_id: str,
         incident_id: str,
         event_index: int,
         event: dict[str, Any],
@@ -261,7 +358,6 @@ class SupabaseTriageStore:
         event_type = str(details.pop("event_type"))
         occurred_at = str(details.pop("occurred_at"))
         return {
-            "workspace_id": workspace_id,
             "incident_id": incident_id,
             "event_index": event_index,
             "event_type": event_type,

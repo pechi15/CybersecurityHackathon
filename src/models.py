@@ -8,6 +8,8 @@ from typing import Any
 
 
 class EntityType(str, Enum):
+    """Explicit subjects used for control inference and attribution-safe reporting."""
+
     PERSON = "person"
     ACCOUNT = "account"
     CREDENTIAL = "credential"
@@ -22,17 +24,17 @@ class EntityType(str, Enum):
 
 
 LEGACY_ENTITY_TYPES = {
-    "identity": "account",
-    "identity_service": "resource",
-    "compute": "workload",
-    "orchestrator": "workload",
-    "service": "workload",
-    "database": "resource",
-    "storage": "resource",
-    "network": "resource",
-    "saas": "resource",
-    "security_control": "resource",
-    "software_package": "package",
+    "identity": EntityType.ACCOUNT.value,
+    "identity_service": EntityType.RESOURCE.value,
+    "compute": EntityType.WORKLOAD.value,
+    "orchestrator": EntityType.WORKLOAD.value,
+    "service": EntityType.WORKLOAD.value,
+    "database": EntityType.RESOURCE.value,
+    "storage": EntityType.RESOURCE.value,
+    "network": EntityType.RESOURCE.value,
+    "saas": EntityType.RESOURCE.value,
+    "security_control": EntityType.RESOURCE.value,
+    "software_package": EntityType.PACKAGE.value,
 }
 
 
@@ -55,7 +57,10 @@ class AssetNode:
     status: str = "healthy"
     provider: str = "on-prem"
     entity_type: str | None = None
+    # Pre-incident targeting/exposure estimate.  This is deliberately not
+    # evidence that the entity is currently controlled.
     attack_likelihood: float | None = None
+    attack_attractiveness: float | None = None
     attack_likelihood_status: str = "unvalidated"
     metadata: dict[str, Any] = field(default_factory=dict)
 
@@ -100,12 +105,22 @@ class AssetNode:
             raise ValueError(f"{node.id}.quarantine_cost must be between 0 and 5")
         if node.attack_likelihood is not None and not 0 <= node.attack_likelihood <= 1:
             raise ValueError(f"{node.id}.attack_likelihood must be between 0 and 1")
-        if node.attack_likelihood_status not in {
-            "empirical", "synthetic", "synthetic-calibrated", "unvalidated"
-        }:
-            raise ValueError(f"{node.id}.attack_likelihood_status is unsupported")
-        if node.entity_type is not None and node.entity_type not in {item.value for item in EntityType}:
-            raise ValueError(f"{node.id}.entity_type is unsupported")
+        if (
+            node.attack_attractiveness is not None
+            and not 0 <= node.attack_attractiveness <= 5
+        ):
+            raise ValueError(
+                f"{node.id}.attack_attractiveness must be between 0 and 5"
+            )
+        valid_statuses = {"empirical", "synthetic", "synthetic-calibrated", "unvalidated"}
+        if node.attack_likelihood_status not in valid_statuses:
+            raise ValueError(
+                f"{node.id}.attack_likelihood_status must be one of {sorted(valid_statuses)}"
+            )
+        if node.entity_type is not None:
+            valid_types = {item.value for item in EntityType}
+            if node.entity_type not in valid_types:
+                raise ValueError(f"{node.id}.entity_type must be one of {sorted(valid_types)}")
         return node
 
     @property
@@ -139,7 +154,10 @@ class Relationship:
         if edge.disruption_cost <= 0:
             raise ValueError("disruption_cost must be greater than zero")
         if edge.calibration_status not in {
-            "empirical", "synthetic", "synthetic-calibrated", "unvalidated"
+            "empirical",
+            "synthetic",
+            "synthetic-calibrated",
+            "unvalidated",
         }:
             raise ValueError("unsupported relationship calibration_status")
         for label in ("calibration_successes", "calibration_failures"):

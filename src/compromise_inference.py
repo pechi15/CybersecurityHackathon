@@ -1,12 +1,13 @@
-"""Evidence-driven compromise beliefs and deterministic graph propagation.
+"""Calibrated compromise beliefs and deterministic graph propagation.
 
-Business impact and target attractiveness deliberately stay outside this
-module.  It answers a narrower question: how strongly does the available
-evidence support attacker control of a particular digital entity?
+This module deliberately keeps *business importance* out of compromise
+inference.  It answers how strongly the available evidence supports control of
+an entity; impact and containment optimisation belong in separate layers.
 
-Probability fields are populated only when every required prior, sensor, and
-edge input is calibrated.  Otherwise callers receive a clearly labelled raw
-belief score for ranking, never a number presented as probability.
+Probability fields are only populated when the prior, every contributing
+sensor profile, and (for propagation) every attack-edge model are calibrated.
+Otherwise callers receive a labelled ``raw_belief_score`` for ranking and a
+qualitative state that cannot silently become an execution probability.
 """
 
 from __future__ import annotations
@@ -22,19 +23,24 @@ from typing import Any, Iterable, Mapping, Sequence
 
 DEFAULT_PRIOR = 0.01
 DEFAULT_MODEL_VERSION = "compromise-belief-v1"
-BEHAVIORAL_HALF_LIFE_HOURS = 6.0
+BEHAVIOURAL_HALF_LIFE_HOURS = 6.0
 _EPSILON = 1e-12
 _Z_90 = 1.6448536269514722
 
 
 class CalibrationStatus(str, Enum):
+    """Provenance of values that are allowed to be presented as probability."""
+
     EMPIRICAL = "empirical"
     SYNTHETIC_CALIBRATED = "synthetic-calibrated"
-    SYNTHETIC = "synthetic-calibrated"  # backwards-friendly alias
+    # A short alias is useful when adapting older fixture data.
+    SYNTHETIC = "synthetic-calibrated"
     UNVALIDATED = "unvalidated"
 
 
 class ControlState(str, Enum):
+    """Qualitative assessment of control, independent of human attribution."""
+
     UNKNOWN = "unknown"
     UNLIKELY = "unlikely"
     SUSPICIOUS = "suspicious"
@@ -48,44 +54,44 @@ class EvidencePolarity(str, Enum):
     CONTRADICTING = "contradicting"
 
 
-def _calibration(value: CalibrationStatus | str) -> CalibrationStatus:
+def _coerce_calibration_status(value: CalibrationStatus | str) -> CalibrationStatus:
     if isinstance(value, CalibrationStatus):
         return value
-    normalized = str(value).strip().lower().replace("_", "-")
-    if normalized in {"synthetic", "synthetic-calibrated"}:
+    normalised = str(value).strip().lower().replace("_", "-")
+    if normalised in {"synthetic", "synthetic-calibrated"}:
         return CalibrationStatus.SYNTHETIC_CALIBRATED
-    return CalibrationStatus(normalized)
+    return CalibrationStatus(normalised)
 
 
-def _polarity(value: EvidencePolarity | str) -> EvidencePolarity:
+def _coerce_polarity(value: EvidencePolarity | str) -> EvidencePolarity:
     if isinstance(value, EvidencePolarity):
         return value
-    normalized = str(value).strip().lower().replace("_", "-")
-    if normalized in {"support", "supports", "positive", "for"}:
+    normalised = str(value).strip().lower().replace("_", "-")
+    if normalised in {"support", "supports", "positive", "for"}:
         return EvidencePolarity.SUPPORTING
-    if normalized in {"against", "negative", "benign", "contradicts"}:
+    if normalised in {"against", "negative", "benign", "contradicts"}:
         return EvidencePolarity.CONTRADICTING
-    return EvidencePolarity(normalized)
+    return EvidencePolarity(normalised)
 
 
-def _unit(value: float, label: str) -> float:
+def _validate_unit_interval(value: float, label: str) -> float:
     number = float(value)
     if not math.isfinite(number) or not 0.0 <= number <= 1.0:
         raise ValueError(f"{label} must be between zero and one")
     return number
 
 
-def _clamp(value: float) -> float:
+def _clamp_probability(value: float) -> float:
     return min(1.0 - _EPSILON, max(_EPSILON, value))
 
 
 def _logit(value: float) -> float:
-    probability = _clamp(value)
+    probability = _clamp_probability(value)
     return math.log(probability / (1.0 - probability))
 
 
 def _logistic(value: float) -> float:
-    if value >= 0:
+    if value >= 0.0:
         term = math.exp(-value)
         return 1.0 / (1.0 + term)
     term = math.exp(value)
@@ -94,10 +100,10 @@ def _logistic(value: float) -> float:
 
 @dataclass(frozen=True)
 class SensorProfile:
-    """Labelled outcomes for one sensor/event pair.
+    """Labelled historical outcomes for one sensor/event pair.
 
-    Likelihood ratios use Laplace smoothing so a finite validation set cannot
-    create infinite confidence from zero observed false positives/negatives.
+    Laplace smoothing avoids infinite likelihood ratios when a finite dataset
+    happens to contain no false positives or false negatives.
     """
 
     source: str
@@ -110,8 +116,6 @@ class SensorProfile:
     model_version: str = "sensor-v1"
 
     def __post_init__(self) -> None:
-        if not self.source or not self.event_type:
-            raise ValueError("sensor source and event_type are required")
         for name in (
             "true_positives",
             "false_positives",
@@ -121,7 +125,13 @@ class SensorProfile:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
-        object.__setattr__(self, "calibration_status", _calibration(self.calibration_status))
+        object.__setattr__(
+            self,
+            "calibration_status",
+            _coerce_calibration_status(self.calibration_status),
+        )
+        if not self.source or not self.event_type:
+            raise ValueError("sensor source and event_type are required")
 
     @property
     def key(self) -> tuple[str, str]:
@@ -145,12 +155,12 @@ class SensorProfile:
 
     @property
     def negative_likelihood_ratio(self) -> float:
-        return (1.0 - self.true_positive_rate) / max(
-            1.0 - self.false_positive_rate, _EPSILON
-        )
+        false_negative_rate = 1.0 - self.true_positive_rate
+        true_negative_rate = 1.0 - self.false_positive_rate
+        return false_negative_rate / max(true_negative_rate, _EPSILON)
 
 
-_NON_DECAYING_EVENTS = {
+_NON_DECAYING_EVENT_TYPES = {
     "canary-access",
     "canary-accessed",
     "credential-use-after-revocation",
@@ -163,7 +173,12 @@ _NON_DECAYING_EVENTS = {
 
 @dataclass(frozen=True)
 class EvidenceRecord:
-    """Normalized evidence about one account/session/device/workload/etc."""
+    """Normalised evidence about control of one digital entity.
+
+    ``entity_id`` should identify the account, credential, session, device,
+    process, workload, or resource actually observed.  It must not be silently
+    replaced with the name of a person who owns that entity.
+    """
 
     id: str
     entity_id: str
@@ -184,18 +199,18 @@ class EvidenceRecord:
             raise ValueError("evidence id, entity_id, source, and event_type are required")
         if self.observed_at.tzinfo is None:
             raise ValueError("observed_at must be timezone-aware")
-        object.__setattr__(self, "polarity", _polarity(self.polarity))
-        _unit(self.confidence, "confidence")
-        _unit(self.quality, "quality")
+        object.__setattr__(self, "polarity", _coerce_polarity(self.polarity))
+        _validate_unit_interval(self.confidence, "confidence")
+        _validate_unit_interval(self.quality, "quality")
 
     @property
     def decays(self) -> bool:
-        event = self.event_type.strip().lower().replace("_", "-").replace(" ", "-")
+        normalised = self.event_type.strip().lower().replace("_", "-").replace(" ", "-")
         return (
             self.behavioral
             and not self.deterministic
             and not self.explicit_clear
-            and event not in _NON_DECAYING_EVENTS
+            and normalised not in _NON_DECAYING_EVENT_TYPES
         )
 
     @classmethod
@@ -205,7 +220,7 @@ class EvidenceRecord:
         *,
         entity_id: str | None = None,
     ) -> "EvidenceRecord":
-        """Adapt a triage Observation without importing its module."""
+        """Adapt the repository's triage ``Observation`` without importing it."""
 
         def read(name: str, default: Any = None) -> Any:
             if isinstance(observation, Mapping):
@@ -214,14 +229,14 @@ class EvidenceRecord:
 
         metadata = dict(read("metadata", {}) or {})
         entity_ids = tuple(str(item) for item in (read("entity_ids", ()) or ()))
-        selected = entity_id
-        if selected is None:
+        selected_entity = entity_id
+        if selected_entity is None:
             if len(entity_ids) != 1:
                 raise ValueError(
                     "entity_id is required when an observation references multiple entities"
                 )
-            selected = entity_ids[0]
-        elif entity_ids and selected not in entity_ids:
+            selected_entity = entity_ids[0]
+        elif entity_ids and selected_entity not in entity_ids:
             raise ValueError("entity_id is not referenced by the observation")
 
         observed_at = read("observed_at")
@@ -229,13 +244,18 @@ class EvidenceRecord:
             observed_at = datetime.fromisoformat(observed_at.replace("Z", "+00:00"))
         if observed_at is None:
             observed_at = datetime.now(timezone.utc)
+
         event_type = str(read("event_type", "event"))
-        event = event_type.lower().replace("_", "-").replace(" ", "-")
-        deterministic_default = event in _NON_DECAYING_EVENTS
-        clear_default = event in {"analyst-cleared", "entity-cleared", "verified-clean"}
+        normalised_event = event_type.lower().replace("_", "-").replace(" ", "-")
+        deterministic_default = normalised_event in _NON_DECAYING_EVENT_TYPES
+        clear_default = normalised_event in {
+            "analyst-cleared",
+            "entity-cleared",
+            "verified-clean",
+        }
         return cls(
             id=str(read("id")),
-            entity_id=str(selected),
+            entity_id=str(selected_entity),
             source=str(read("source", "unknown")),
             event_type=event_type,
             observed_at=observed_at,
@@ -244,7 +264,7 @@ class EvidenceRecord:
                 if metadata.get("correlation_id") is not None
                 else None
             ),
-            polarity=_polarity(
+            polarity=_coerce_polarity(
                 metadata.get("evidence_polarity", metadata.get("polarity", "supporting"))
             ),
             confidence=float(read("confidence", 1.0)),
@@ -258,6 +278,8 @@ class EvidenceRecord:
 
 @dataclass(frozen=True)
 class EntityBelief:
+    """Hybrid result: rankable belief plus probability only when calibrated."""
+
     entity_id: str
     raw_belief_score: float
     posterior_mean: float | None
@@ -274,10 +296,15 @@ class EntityBelief:
     def __post_init__(self) -> None:
         if not 0.0 <= float(self.raw_belief_score) <= 100.0:
             raise ValueError("raw_belief_score must be between zero and 100")
-        object.__setattr__(self, "calibration_status", _calibration(self.calibration_status))
+        object.__setattr__(
+            self,
+            "calibration_status",
+            _coerce_calibration_status(self.calibration_status),
+        )
         if not isinstance(self.control_state, ControlState):
             object.__setattr__(self, "control_state", ControlState(str(self.control_state)))
-        _unit(self.prior, "prior")
+        _validate_unit_interval(self.prior, "prior")
+
         interval = (self.posterior_mean, self.lower_90, self.upper_90)
         if self.calibration_status is CalibrationStatus.UNVALIDATED:
             if any(value is not None for value in interval):
@@ -285,20 +312,16 @@ class EntityBelief:
         elif any(value is None for value in interval):
             raise ValueError("calibrated beliefs require mean and 90% interval")
         else:
-            mean = float(self.posterior_mean)  # type: ignore[arg-type]
-            lower = float(self.lower_90)  # type: ignore[arg-type]
-            upper = float(self.upper_90)  # type: ignore[arg-type]
-            for label, value in (
-                ("posterior_mean", mean),
-                ("lower_90", lower),
-                ("upper_90", upper),
-            ):
-                _unit(value, label)
+            mean, lower, upper = (float(value) for value in interval if value is not None)
+            for label, value in (("posterior_mean", mean), ("lower_90", lower), ("upper_90", upper)):
+                _validate_unit_interval(value, label)
             if not lower <= mean <= upper:
                 raise ValueError("probability interval must contain posterior_mean")
 
     @property
     def raw_score(self) -> float:
+        """Compatibility alias for the shorter name used by some adapters."""
+
         return self.raw_belief_score
 
     @property
@@ -324,6 +347,8 @@ class EntityBelief:
 
 @dataclass(frozen=True)
 class AttackEdge:
+    """Directed opportunity for attacker control to propagate."""
+
     source: str
     target: str
     probability: float
@@ -334,8 +359,12 @@ class AttackEdge:
     def __post_init__(self) -> None:
         if not self.source or not self.target:
             raise ValueError("attack edges require source and target")
-        _unit(self.probability, "edge probability")
-        object.__setattr__(self, "calibration_status", _calibration(self.calibration_status))
+        _validate_unit_interval(self.probability, "edge probability")
+        object.__setattr__(
+            self,
+            "calibration_status",
+            _coerce_calibration_status(self.calibration_status),
+        )
 
     @property
     def id(self) -> str:
@@ -345,30 +374,42 @@ class AttackEdge:
 ProfileCollection = Mapping[Any, SensorProfile] | Iterable[SensorProfile]
 
 
-def _profiles(profiles: ProfileCollection) -> dict[Any, SensorProfile]:
-    result: dict[Any, SensorProfile] = {}
-    items = profiles.items() if isinstance(profiles, Mapping) else ((None, p) for p in profiles)
-    for supplied_key, profile in items:
+def _normalise_profiles(profiles: ProfileCollection) -> dict[Any, SensorProfile]:
+    if isinstance(profiles, Mapping):
+        result: dict[Any, SensorProfile] = {}
+        for key, profile in profiles.items():
+            if not isinstance(profile, SensorProfile):
+                raise TypeError("profiles must contain SensorProfile values")
+            result[key] = profile
+            result[profile.key] = profile
+        return result
+    result = {}
+    for profile in profiles:
         if not isinstance(profile, SensorProfile):
             raise TypeError("profiles must contain SensorProfile values")
-        if supplied_key is not None:
-            result[supplied_key] = profile
         result[profile.key] = profile
     return result
 
 
-def _profile_for(profiles: Mapping[Any, SensorProfile], item: EvidenceRecord) -> SensorProfile | None:
-    keys: Sequence[Any] = (
-        (item.source, item.event_type),
-        f"{item.source}:{item.event_type}",
-        item.event_type,
-        item.source,
+def _find_profile(
+    profiles: Mapping[Any, SensorProfile], evidence: EvidenceRecord
+) -> SensorProfile | None:
+    candidates: Sequence[Any] = (
+        (evidence.source, evidence.event_type),
+        f"{evidence.source}:{evidence.event_type}",
+        evidence.event_type,
+        evidence.source,
     )
-    return next((profiles[key] for key in keys if key in profiles), None)
+    for key in candidates:
+        if key in profiles:
+            return profiles[key]
+    return None
 
 
-def _combined_status(statuses: Iterable[CalibrationStatus | str]) -> CalibrationStatus:
-    values = [_calibration(value) for value in statuses]
+def _combine_calibration_status(
+    statuses: Iterable[CalibrationStatus | str],
+) -> CalibrationStatus:
+    values = [_coerce_calibration_status(value) for value in statuses]
     if not values or CalibrationStatus.UNVALIDATED in values:
         return CalibrationStatus.UNVALIDATED
     if all(value is CalibrationStatus.EMPIRICAL for value in values):
@@ -376,85 +417,101 @@ def _combined_status(statuses: Iterable[CalibrationStatus | str]) -> Calibration
     return CalibrationStatus.SYNTHETIC_CALIBRATED
 
 
-def _weight(item: EvidenceRecord, as_of: datetime) -> float:
-    age_hours = max(0.0, (as_of - item.observed_at).total_seconds()) / 3600.0
+def _evidence_weight(evidence: EvidenceRecord, as_of: datetime) -> float:
+    age_seconds = max(0.0, (as_of - evidence.observed_at).total_seconds())
+    age_hours = age_seconds / 3600.0
     decay = (
-        0.5 ** (age_hours / BEHAVIORAL_HALF_LIFE_HOURS)
-        if item.decays
+        0.5 ** (age_hours / BEHAVIOURAL_HALF_LIFE_HOURS)
+        if evidence.decays
         else 1.0
     )
-    return item.confidence * item.quality * decay
+    return evidence.confidence * evidence.quality * decay
 
 
-def _contribution(
-    item: EvidenceRecord,
+def _point_log_contribution(
+    evidence: EvidenceRecord,
     profile: SensorProfile | None,
     as_of: datetime,
 ) -> float:
-    weight = _weight(item, as_of)
+    weight = _evidence_weight(evidence, as_of)
     if profile is None:
-        # Monotonic ranking heuristic only; never exposed as probability.
-        return (2.0 if item.polarity is EvidencePolarity.SUPPORTING else -2.0) * weight
+        # A monotonic risk-ranking contribution, intentionally not a likelihood
+        # ratio and therefore never exposed as probability.
+        return (2.0 if evidence.polarity is EvidencePolarity.SUPPORTING else -2.0) * weight
     ratio = (
         profile.positive_likelihood_ratio
-        if item.polarity is EvidencePolarity.SUPPORTING
+        if evidence.polarity is EvidencePolarity.SUPPORTING
         else profile.negative_likelihood_ratio
     )
     return weight * math.log(max(ratio, _EPSILON))
 
 
-def _deduplicate(
-    records: Iterable[EvidenceRecord],
+def _deduplicate_evidence(
+    evidence: Iterable[EvidenceRecord],
     profiles: Mapping[Any, SensorProfile],
     as_of: datetime,
 ) -> list[tuple[EvidenceRecord, SensorProfile | None, float]]:
     strongest: dict[
-        tuple[str, str, str, str, int],
+        tuple[str, str, str, str],
         tuple[EvidenceRecord, SensorProfile | None, float],
     ] = {}
-    for item in sorted(records, key=lambda value: (value.observed_at, value.id)):
-        profile = _profile_for(profiles, item)
-        contribution = _contribution(item, profile, as_of)
-        key = (
+    records = sorted(evidence, key=lambda item: (item.observed_at, item.id))
+    for item in records:
+        profile = _find_profile(profiles, item)
+        contribution = _point_log_contribution(item, profile, as_of)
+        window = int(item.observed_at.timestamp()) // (5 * 60)
+        # A vendor correlation ID identifies one underlying event even when
+        # delayed pipelines deliver copies in different time windows. Without
+        # an ID, conservatively collapse only same-sensor events in a five-minute
+        # window so genuinely repeated behavior can still add evidence.
+        correlation_group = (
+            f"correlation:{item.correlation_id}"
+            if item.correlation_id
+            else f"window:{window}"
+        )
+        group = (
             item.source,
             item.event_type,
-            item.correlation_id or "__uncorrelated__",
+            correlation_group,
             item.entity_id,
-            int(item.observed_at.timestamp()) // 300,
         )
-        previous = strongest.get(key)
+        previous = strongest.get(group)
         if previous is None or abs(contribution) > abs(previous[2]):
-            strongest[key] = (item, profile, contribution)
+            strongest[group] = (item, profile, contribution)
     return sorted(strongest.values(), key=lambda row: (row[0].observed_at, row[0].id))
 
 
 def _quantile(values: Sequence[float], probability: float) -> float:
+    if not values:
+        raise ValueError("cannot calculate a quantile of an empty sequence")
     ordered = sorted(values)
     position = (len(ordered) - 1) * probability
-    low = int(math.floor(position))
-    high = int(math.ceil(position))
-    if low == high:
-        return ordered[low]
-    fraction = position - low
-    return ordered[low] * (1.0 - fraction) + ordered[high] * fraction
+    lower_index = int(math.floor(position))
+    upper_index = int(math.ceil(position))
+    if lower_index == upper_index:
+        return ordered[lower_index]
+    fraction = position - lower_index
+    return ordered[lower_index] * (1.0 - fraction) + ordered[upper_index] * fraction
 
 
-def _state(
-    raw: float,
+def _control_state(
+    *,
+    raw_score: float,
     mean: float | None,
     lower: float | None,
     upper: float | None,
-    *,
     has_support: bool,
-    deterministic: bool = False,
-    cleared: bool = False,
+    deterministic_support: bool = False,
+    explicitly_cleared: bool = False,
 ) -> ControlState:
-    if cleared:
+    if explicitly_cleared:
         return ControlState.CLEARED
-    if deterministic:
+    if deterministic_support:
         return ControlState.CONFIRMED_COMPROMISED
     if mean is None or lower is None or upper is None:
-        return ControlState.SUSPICIOUS if has_support and raw >= 35.0 else ControlState.UNKNOWN
+        # Unvalidated evidence can raise suspicion, but can never justify the
+        # calibrated "likely" state or automatic disruptive containment.
+        return ControlState.SUSPICIOUS if has_support and raw_score >= 35.0 else ControlState.UNKNOWN
     if lower >= 0.70:
         return ControlState.LIKELY_COMPROMISED
     if mean >= 0.35:
@@ -476,114 +533,124 @@ def infer_entity_belief(
     interval_samples: int = 5_000,
     seed: int = 7,
 ) -> EntityBelief:
-    """Fuse one entity's direct evidence with weighted log likelihood ratios."""
+    """Fuse direct evidence for one entity using weighted log likelihood ratios."""
 
-    _unit(prior, "prior")
+    _validate_unit_interval(prior, "prior")
     if interval_samples <= 0:
         raise ValueError("interval_samples must be positive")
-    records = [item for item in evidence if item.entity_id == entity_id]
+    selected_records = [item for item in evidence if item.entity_id == entity_id]
     if as_of is None:
         as_of = max(
-            (item.observed_at for item in records),
+            (item.observed_at for item in selected_records),
             default=datetime.now(timezone.utc),
         )
     if as_of.tzinfo is None:
         raise ValueError("as_of must be timezone-aware")
 
-    profile_map = _profiles(profiles)
-    selected = _deduplicate(records, profile_map, as_of)
-    log_odds = _logit(prior) + sum(row[2] for row in selected)
-    point = _logistic(log_odds)
+    profile_map = _normalise_profiles(profiles)
+    deduplicated = _deduplicate_evidence(selected_records, profile_map, as_of)
+    log_odds = _logit(prior)
+    for _, _, contribution in deduplicated:
+        log_odds += contribution
+    point_posterior = _logistic(log_odds)
+
     support = tuple(
         item.id
-        for item, _, _ in selected
+        for item, _, _ in deduplicated
         if item.polarity is EvidencePolarity.SUPPORTING and not item.explicit_clear
     )
     contradict = tuple(
         item.id
-        for item, _, _ in selected
+        for item, _, _ in deduplicated
         if item.polarity is EvidencePolarity.CONTRADICTING or item.explicit_clear
     )
-    cleared = any(item.explicit_clear for item, _, _ in selected)
-    deterministic = any(
+    explicitly_cleared = any(item.explicit_clear for item, _, _ in deduplicated)
+    deterministic_support = any(
         item.deterministic
         and item.polarity is EvidencePolarity.SUPPORTING
         and not item.explicit_clear
-        for item, _, _ in selected
+        for item, _, _ in deduplicated
     )
-    raw = 0.0 if cleared else 100.0 if deterministic else point * 100.0
-    raw = round(min(100.0, max(0.0, raw)), 6)
 
-    inputs: list[CalibrationStatus | str] = [prior_calibration_status]
-    inputs.extend(
-        profile.calibration_status if profile else CalibrationStatus.UNVALIDATED
-        for _, profile, _ in selected
-    )
-    status = _combined_status(inputs)
-    mean = lower = upper = None
+    raw_score = 0.0 if explicitly_cleared else 100.0 if deterministic_support else point_posterior * 100.0
+    raw_score = round(min(100.0, max(0.0, raw_score)), 6)
+
+    calibration_inputs: list[CalibrationStatus | str] = [prior_calibration_status]
+    for _, profile, _ in deduplicated:
+        calibration_inputs.append(
+            profile.calibration_status if profile is not None else CalibrationStatus.UNVALIDATED
+        )
+    status = _combine_calibration_status(calibration_inputs)
+
+    posterior_mean: float | None = None
+    lower_90: float | None = None
+    upper_90: float | None = None
     if status is not CalibrationStatus.UNVALIDATED:
         rng = random.Random(seed)
         samples: list[float] = []
         for _ in range(interval_samples):
             sampled_rates: dict[tuple[str, str, str], tuple[float, float]] = {}
             trial_log_odds = _logit(prior)
-            for item, profile, _ in selected:
-                if profile is None:  # pragma: no cover - guarded by status
+            for item, profile, _ in deduplicated:
+                if profile is None:  # Defensive; calibration would be unvalidated.
                     continue
-                key = (profile.source, profile.event_type, profile.model_version)
-                if key not in sampled_rates:
-                    sampled_rates[key] = (
-                        _clamp(
-                            rng.betavariate(
-                                profile.true_positives + 1.0,
-                                profile.false_negatives + 1.0,
-                            )
-                        ),
-                        _clamp(
-                            rng.betavariate(
-                                profile.false_positives + 1.0,
-                                profile.true_negatives + 1.0,
-                            )
-                        ),
+                profile_key = (profile.source, profile.event_type, profile.model_version)
+                if profile_key not in sampled_rates:
+                    sampled_tpr = rng.betavariate(
+                        profile.true_positives + 1.0,
+                        profile.false_negatives + 1.0,
                     )
-                tpr, fpr = sampled_rates[key]
-                ratio = (
-                    tpr / fpr
-                    if item.polarity is EvidencePolarity.SUPPORTING
-                    else (1.0 - tpr) / max(1.0 - fpr, _EPSILON)
-                )
-                trial_log_odds += _weight(item, as_of) * math.log(max(ratio, _EPSILON))
+                    sampled_fpr = rng.betavariate(
+                        profile.false_positives + 1.0,
+                        profile.true_negatives + 1.0,
+                    )
+                    sampled_rates[profile_key] = (
+                        _clamp_probability(sampled_tpr),
+                        _clamp_probability(sampled_fpr),
+                    )
+                sampled_tpr, sampled_fpr = sampled_rates[profile_key]
+                if item.polarity is EvidencePolarity.SUPPORTING:
+                    ratio = sampled_tpr / sampled_fpr
+                else:
+                    ratio = (1.0 - sampled_tpr) / max(1.0 - sampled_fpr, _EPSILON)
+                trial_log_odds += _evidence_weight(item, as_of) * math.log(max(ratio, _EPSILON))
             samples.append(_logistic(trial_log_odds))
-        mean = point
-        lower = min(_quantile(samples, 0.05), mean)
-        upper = max(_quantile(samples, 0.95), mean)
-        if cleared:
-            mean = lower = upper = 0.0
-        elif deterministic:
-            mean = lower = upper = 1.0
+
+        # The point estimate follows the specified log-odds equation.  Expand
+        # the sampled bounds when necessary so numerical Monte Carlo noise can
+        # never produce an interval that excludes that estimate.
+        posterior_mean = point_posterior
+        lower_90 = min(_quantile(samples, 0.05), posterior_mean)
+        upper_90 = max(_quantile(samples, 0.95), posterior_mean)
+        if explicitly_cleared:
+            posterior_mean = lower_90 = upper_90 = 0.0
+        elif deterministic_support:
+            posterior_mean = lower_90 = upper_90 = 1.0
 
     return EntityBelief(
         entity_id=entity_id,
-        raw_belief_score=raw,
-        posterior_mean=mean,
-        lower_90=lower,
-        upper_90=upper,
+        raw_belief_score=raw_score,
+        posterior_mean=posterior_mean,
+        lower_90=lower_90,
+        upper_90=upper_90,
         calibration_status=status,
-        control_state=_state(
-            raw,
-            mean,
-            lower,
-            upper,
+        control_state=_control_state(
+            raw_score=raw_score,
+            mean=posterior_mean,
+            lower=lower_90,
+            upper=upper_90,
             has_support=bool(support),
-            deterministic=deterministic,
-            cleared=cleared,
+            deterministic_support=deterministic_support,
+            explicitly_cleared=explicitly_cleared,
         ),
         supporting_evidence=support,
         contradicting_evidence=contradict,
         model_version=model_version,
         prior=prior,
-        prior_provisional=_calibration(prior_calibration_status)
-        is CalibrationStatus.UNVALIDATED,
+        prior_provisional=(
+            _coerce_calibration_status(prior_calibration_status)
+            is CalibrationStatus.UNVALIDATED
+        ),
     )
 
 
@@ -593,48 +660,60 @@ def infer_entity_beliefs(
     profiles: ProfileCollection,
     *,
     prior: float = DEFAULT_PRIOR,
+    priors: Mapping[str, float] | None = None,
     prior_calibration_status: CalibrationStatus | str = CalibrationStatus.UNVALIDATED,
     as_of: datetime | None = None,
     model_version: str = DEFAULT_MODEL_VERSION,
     interval_samples: int = 5_000,
     seed: int = 7,
 ) -> dict[str, EntityBelief]:
-    records = list(evidence)
-    profile_map = _profiles(profiles)
+    """Infer comparable beliefs for a collection of entity identifiers."""
+
+    evidence_records = list(evidence)
+    profile_records = _normalise_profiles(profiles)
     if as_of is None:
         as_of = max(
-            (item.observed_at for item in records),
+            (item.observed_at for item in evidence_records),
             default=datetime.now(timezone.utc),
+        )
+    unique_ids = tuple(dict.fromkeys(str(item) for item in entity_ids))
+    prior_by_entity = dict(priors or {})
+    unknown_priors = set(prior_by_entity) - set(unique_ids)
+    if unknown_priors:
+        raise ValueError(
+            f"priors reference unknown entities: {sorted(unknown_priors)}"
         )
     return {
         entity_id: infer_entity_belief(
             entity_id,
-            records,
-            profile_map,
-            prior=prior,
+            evidence_records,
+            profile_records,
+            prior=prior_by_entity.get(entity_id, prior),
             prior_calibration_status=prior_calibration_status,
             as_of=as_of,
             model_version=model_version,
             interval_samples=interval_samples,
             seed=seed,
         )
-        for entity_id in dict.fromkeys(str(item) for item in entity_ids)
+        for entity_id in unique_ids
     }
 
 
-def _wilson(successes: int, trials: int) -> tuple[float, float]:
+def _wilson_interval(successes: int, trials: int) -> tuple[float, float]:
+    if trials <= 0:
+        raise ValueError("trials must be positive")
     proportion = successes / trials
-    denominator = 1.0 + _Z_90**2 / trials
-    center = (proportion + _Z_90**2 / (2.0 * trials)) / denominator
+    denominator = 1.0 + (_Z_90**2 / trials)
+    centre = (proportion + (_Z_90**2 / (2.0 * trials))) / denominator
     margin = (
         _Z_90
         * math.sqrt(
-            proportion * (1.0 - proportion) / trials
-            + _Z_90**2 / (4.0 * trials**2)
+            (proportion * (1.0 - proportion) / trials)
+            + (_Z_90**2 / (4.0 * trials**2))
         )
         / denominator
     )
-    return max(0.0, center - margin), min(1.0, center + margin)
+    return max(0.0, centre - margin), min(1.0, centre + margin)
 
 
 def propagate_control_beliefs(
@@ -646,106 +725,124 @@ def propagate_control_beliefs(
     max_steps: int = 8,
     model_version: str = "control-propagation-v1",
 ) -> dict[str, EntityBelief]:
-    """Propagate control through one fixed sampled attack graph per trial."""
+    """Estimate entity control over a directed attack graph.
+
+    Each edge is sampled exactly once in a trial.  Reachability then operates
+    over that fixed sampled graph, so two overlapping paths cannot repeatedly
+    resample or double-count their shared edge.
+    """
 
     if trials <= 0:
         raise ValueError("trials must be positive")
-    if not 0 <= max_steps <= 8:
+    if max_steps < 0 or max_steps > 8:
         raise ValueError("max_steps must be between zero and eight")
     edges = list(attack_edges)
     if any(not isinstance(edge, AttackEdge) for edge in edges):
         raise TypeError("attack_edges must contain AttackEdge values")
+
     nodes = set(entity_beliefs)
     for edge in edges:
-        nodes.update((edge.source, edge.target))
+        nodes.add(edge.source)
+        nodes.add(edge.target)
     ordered_nodes = sorted(nodes)
     ordered_edges = sorted(edges, key=lambda edge: (edge.source, edge.target, edge.id))
 
-    status = _combined_status(
-        [belief.calibration_status for belief in entity_beliefs.values()]
-        + [edge.calibration_status for edge in ordered_edges]
+    calibration_inputs: list[CalibrationStatus | str] = [
+        belief.calibration_status for belief in entity_beliefs.values()
+    ] + [edge.calibration_status for edge in ordered_edges]
+    calibrated = bool(entity_beliefs) and all(
+        belief.posterior_mean is not None for belief in entity_beliefs.values()
     )
-    if not entity_beliefs or any(
-        belief.posterior_mean is None for belief in entity_beliefs.values()
-    ):
+    status = _combine_calibration_status(calibration_inputs)
+    if not calibrated:
         status = CalibrationStatus.UNVALIDATED
 
-    direct: dict[str, float] = {}
+    direct_probability: dict[str, float] = {}
     for node in ordered_nodes:
         belief = entity_beliefs.get(node)
-        if belief is None or belief.control_state is ControlState.CLEARED:
-            direct[node] = 0.0
+        if belief is None:
+            direct_probability[node] = 0.0
         elif belief.control_state is ControlState.CONFIRMED_COMPROMISED:
-            direct[node] = 1.0
+            direct_probability[node] = 1.0
+        elif belief.control_state is ControlState.CLEARED:
+            direct_probability[node] = 0.0
         elif belief.posterior_mean is not None:
-            direct[node] = belief.posterior_mean
+            direct_probability[node] = belief.posterior_mean
         else:
-            direct[node] = belief.raw_belief_score / 100.0
+            # Only used to produce a labelled raw risk score.  It is never
+            # returned or consumed as calibrated probability.
+            direct_probability[node] = belief.raw_belief_score / 100.0
 
     rng = random.Random(seed)
-    counts = {node: 0 for node in ordered_nodes}
+    controlled_count = {node: 0 for node in ordered_nodes}
     for _ in range(trials):
-        controlled = {node for node in ordered_nodes if rng.random() < direct[node]}
+        controlled = {
+            node for node in ordered_nodes if rng.random() < direct_probability[node]
+        }
         frontier = set(controlled)
-        # Each attack edge is sampled once, then shared by every overlapping path.
         live_edges = [rng.random() < edge.probability for edge in ordered_edges]
         for _step in range(max_steps):
             if not frontier:
                 break
-            added = {
-                edge.target
-                for edge, live in zip(ordered_edges, live_edges)
-                if live and edge.source in frontier and edge.target not in controlled
-            }
-            if not added:
+            newly_controlled: set[str] = set()
+            for edge, is_live in zip(ordered_edges, live_edges):
+                if is_live and edge.source in frontier and edge.target not in controlled:
+                    newly_controlled.add(edge.target)
+            if not newly_controlled:
                 break
-            controlled.update(added)
-            frontier = added
+            controlled.update(newly_controlled)
+            frontier = newly_controlled
         for node in controlled:
-            counts[node] += 1
+            controlled_count[node] += 1
 
     result: dict[str, EntityBelief] = {}
     for node in ordered_nodes:
         base = entity_beliefs.get(node)
-        frequency = counts[node] / trials
-        raw = round(frequency * 100.0, 6)
-        mean = lower = upper = None
+        frequency = controlled_count[node] / trials
+        raw_score = round(frequency * 100.0, 6)
+        mean: float | None = None
+        lower: float | None = None
+        upper: float | None = None
         if status is not CalibrationStatus.UNVALIDATED:
             mean = frequency
-            lower, upper = _wilson(counts[node], trials)
-            lower, upper = min(lower, mean), max(upper, mean)
-        confirmed = bool(
-            base and base.control_state is ControlState.CONFIRMED_COMPROMISED
+            lower, upper = _wilson_interval(controlled_count[node], trials)
+            lower = min(lower, mean)
+            upper = max(upper, mean)
+
+        direct_confirmed = (
+            base is not None
+            and base.control_state is ControlState.CONFIRMED_COMPROMISED
         )
-        cleared = bool(base and base.control_state is ControlState.CLEARED)
+        direct_cleared = base is not None and base.control_state is ControlState.CLEARED
         result[node] = EntityBelief(
             entity_id=node,
-            raw_belief_score=raw,
+            raw_belief_score=raw_score,
             posterior_mean=mean,
             lower_90=lower,
             upper_90=upper,
             calibration_status=status,
-            control_state=_state(
-                raw,
-                mean,
-                lower,
-                upper,
-                has_support=bool(base and base.supporting_evidence) or frequency > 0,
-                deterministic=confirmed,
-                cleared=cleared,
+            control_state=_control_state(
+                raw_score=raw_score,
+                mean=mean,
+                lower=lower,
+                upper=upper,
+                has_support=bool(base and base.supporting_evidence) or frequency > 0.0,
+                deterministic_support=direct_confirmed,
+                explicitly_cleared=direct_cleared,
             ),
             supporting_evidence=base.supporting_evidence if base else (),
             contradicting_evidence=base.contradicting_evidence if base else (),
             model_version=model_version,
             prior=base.prior if base else 0.0,
-            prior_provisional=base.prior_provisional if base else True,
+            prior_provisional=(
+                base.prior_provisional if base else status is CalibrationStatus.UNVALIDATED
+            ),
         )
     return result
 
 
 def stable_seed(namespace: str, base_seed: int = 7) -> int:
-    """Return a deterministic process-independent partition seed."""
+    """Return a process-independent seed for callers partitioning simulations."""
 
     digest = hashlib.sha256(namespace.encode("utf-8")).digest()
     return base_seed ^ int.from_bytes(digest[:8], "big")
-

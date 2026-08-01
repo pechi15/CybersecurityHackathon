@@ -9,6 +9,7 @@ explicit analyst approval.
 from __future__ import annotations
 
 import hashlib
+import json
 import itertools
 import math
 import re
@@ -32,6 +33,7 @@ from .compromise_inference import (
     infer_entity_beliefs,
     propagate_control_beliefs,
 )
+from .containment_planner import ContainmentPlan, ContainmentPlanner, IncidentBelief
 from .graph_engine import ContainmentGraph
 
 
@@ -119,10 +121,26 @@ def _validate_evidence_uri(value: str) -> str:
     parsed = urlparse(value)
     if parsed.query or parsed.fragment:
         raise ValueError("evidence_uri must not contain query credentials or fragments")
-    if parsed.scheme not in {"azure", "https", "fixture"}:
-        raise ValueError("evidence_uri must use azure://, fixture://, or https://")
-    if parsed.scheme == "https" and not parsed.netloc.endswith(".blob.core.windows.net"):
-        raise ValueError("https evidence must point to Azure Blob Storage")
+    allowed_schemes = {
+        "azure",
+        "evidence",
+        "fixture",
+        "gs",
+        "https",
+        "r2",
+        "s3",
+        "supabase",
+    }
+    if parsed.scheme not in allowed_schemes:
+        raise ValueError(
+            "evidence_uri must use a supported immutable evidence-reference scheme"
+        )
+    if not parsed.netloc or (
+        parsed.scheme != "fixture" and not parsed.path.strip("/")
+    ):
+        raise ValueError("evidence_uri must identify a store and immutable object path")
+    if parsed.username or parsed.password or ".." in parsed.path.split("/"):
+        raise ValueError("evidence_uri must not contain credentials or path traversal")
     return value
 
 
@@ -281,6 +299,8 @@ class TimelineEvent:
 
 @dataclass(frozen=True)
 class IncidentHypothesis:
+    """A control hypothesis without claiming a human is the attacker."""
+
     id: str
     label: str
     target_entities: tuple[str, ...]
@@ -294,6 +314,8 @@ class IncidentHypothesis:
 
 @dataclass(frozen=True)
 class AnalystPrincipal:
+    """Authenticated identity supplied by a privileged response backend."""
+
     subject: str
     roles: frozenset[str]
     authenticated: bool = True
@@ -430,6 +452,14 @@ class IncidentCase:
     entity_control_beliefs: dict[str, EntityBelief] = field(default_factory=dict)
     incident_hypotheses: list[IncidentHypothesis] = field(default_factory=list)
     sensor_profiles: tuple[SensorProfile, ...] = ()
+    containment_belief: IncidentBelief | None = None
+    containment_plan: ContainmentPlan | None = None
+    graph_revision: str = ""
+    graph_snapshot_sha256: str | None = None
+    active_cut_edges: frozenset[tuple[str, str]] = frozenset()
+    active_quarantined_nodes: frozenset[str] = frozenset()
+    containment_verification_evidence: tuple[str, ...] = ()
+    knowledge_validity: dict[str, ValidityState] = field(default_factory=dict)
     phase: IncidentPhase = IncidentPhase.CONTAINED_PENDING_EVIDENCE
     evidence_preserved: bool = False
     containment_verified: bool = False
@@ -445,7 +475,6 @@ class IncidentCase:
     recommended_bundle: tuple[str, ...] = ()
     results: dict[str, ActionResult] = field(default_factory=dict)
     action_events: list[dict[str, Any]] = field(default_factory=list)
-
 
 class InMemoryCaseStore:
     def __init__(self) -> None:
@@ -576,16 +605,48 @@ class TriageAgent:
         incident.evidence_preserved = True
         self._event(incident, "evidence_preserved", evidence_uri=evidence_uri)
 
-    def verify_containment(self, incident_id: str, *, verified: bool) -> None:
+    def verify_containment(
+        self,
+        incident_id: str,
+        *,
+        verified: bool,
+        verification_evidence: Sequence[str] = (),
+    ) -> None:
         incident = self.store.get(incident_id)
         if not incident.evidence_preserved:
             raise TriageSafetyError("preserve evidence before verifying containment")
-        incident.containment_verified = verified
-        incident.phase = (
-            IncidentPhase.ASSESSING if verified else IncidentPhase.CONTAINED_PENDING_EVIDENCE
-        )
-        self._event(incident, "containment_verified" if verified else "containment_unverified")
 
+        evidence = tuple(sorted({str(item).strip() for item in verification_evidence if str(item).strip()}))
+        if verified and incident.containment_plan is not None:
+            plan = incident.containment_plan
+            if plan.strict_containment:
+                evidence = tuple(sorted({*evidence, "planner:strict-containment"}))
+            elif not evidence:
+                raise TriageSafetyError(
+                    "a risk-balanced containment plan needs independent verification evidence"
+                )
+            incident.active_cut_edges = plan.cut_edges
+            incident.active_quarantined_nodes = plan.quarantined_nodes
+        elif verified and not evidence and not incident.simulation_only:
+            raise TriageSafetyError("live containment needs verification evidence")
+
+        incident.containment_verified = verified
+        incident.containment_verification_evidence = evidence if verified else ()
+        if not verified:
+            incident.active_cut_edges = frozenset()
+            incident.active_quarantined_nodes = frozenset()
+        incident.phase = (
+            IncidentPhase.ASSESSING
+            if verified
+            else IncidentPhase.CONTAINED_PENDING_EVIDENCE
+        )
+        self._event(
+            incident,
+            "containment_verified" if verified else "containment_unverified",
+            evidence=list(incident.containment_verification_evidence),
+            cuts=sorted(incident.active_cut_edges),
+            quarantined=sorted(incident.active_quarantined_nodes),
+        )
     def refresh_graph_snapshot(
         self,
         incident_id: str,
@@ -621,6 +682,13 @@ class TriageAgent:
                 incident.containment_verified = False
                 incident.phase = IncidentPhase.CONTAINED_PENDING_EVIDENCE
                 self._event(incident, "containment_escape", observation_id=observation.id)
+            if observation.event_type == "credential_use_after_revocation":
+                self._event(
+                    incident,
+                    "deterministic_compromise_evidence",
+                    observation_id=observation.id,
+                    entities=list(observation.entity_ids),
+                )
         incident.observations.sort(key=lambda item: (item.observed_at, item.id))
         return accepted
 
@@ -628,42 +696,69 @@ class TriageAgent:
         incident = self.store.get(incident_id)
         self._require_assessable(incident)
         incident.phase = IncidentPhase.ASSESSING
+
+        evidence = self._evidence_records(incident)
+        planner_priors = (
+            dict(incident.containment_belief.compromise_probability)
+            if incident.containment_belief is not None
+            else {}
+        )
         direct = infer_entity_beliefs(
             incident.graph.assets,
-            self._evidence_records(incident),
+            evidence,
             incident.sensor_profiles,
             prior=0.01,
+            priors=planner_priors or None,
             prior_calibration_status=self._prior_status(incident),
-            model_version="direct-evidence-v1",
+            model_version=(
+                "containment-posterior+direct-evidence-v1"
+                if planner_priors
+                else "direct-evidence-v1"
+            ),
             interval_samples=5000,
             seed=7,
         )
-        attack_edges = tuple(
-            AttackEdge(
-                edge.source,
-                edge.target,
-                edge.attack_probability,
-                self._calibration_status(
-                    edge.calibration_status
-                    if edge.calibration_status != "unvalidated"
-                    else (incident.graph.metadata.get("triage") or {}).get(
-                        "edge_calibration_status", "unvalidated"
+
+        # Main's IncidentBelief already contains path/choice propagation.  Do
+        # not propagate those marginals through the graph a second time.
+        if incident.containment_belief is not None:
+            control_beliefs = direct
+        else:
+            planner = ContainmentPlanner(incident.graph)
+            attack_edges: list[AttackEdge] = []
+            for relationship in incident.graph.relationships:
+                edge = (relationship.source, relationship.target)
+                if (
+                    edge in incident.active_cut_edges
+                    or relationship.source in incident.active_quarantined_nodes
+                    or relationship.target in incident.active_quarantined_nodes
+                ):
+                    continue
+                transition = planner.transition_for_relationship(relationship)
+                if transition is None or transition.transition_probability <= 0:
+                    continue
+                attack_edges.append(
+                    AttackEdge(
+                        relationship.source,
+                        relationship.target,
+                        transition.transition_probability,
+                        self._calibration_status(relationship.calibration_status),
+                        relationship.model_version,
+                        (
+                            f"{relationship.source}->{relationship.target}:"
+                            f"{relationship.relationship}"
+                        ),
                     )
-                ),
-                edge.model_version,
-                f"{edge.source}->{edge.target}:{edge.relationship}",
+                )
+            control_beliefs = propagate_control_beliefs(
+                direct,
+                attack_edges,
+                trials=5000,
+                seed=7,
+                max_steps=8,
+                model_version="graph-control-v1",
             )
-            for edge in incident.graph.relationships
-            if edge.attack_probability > 0
-        )
-        control_beliefs = propagate_control_beliefs(
-            direct,
-            attack_edges,
-            trials=5000,
-            seed=7,
-            max_steps=8,
-            model_version="graph-control-v1",
-        )
+
         incident.entity_control_beliefs = control_beliefs
         compromise = {
             entity_id: self._belief_estimate(belief)
@@ -677,7 +772,10 @@ class TriageAgent:
             TimelineEvent(
                 item.observed_at,
                 item.id,
-                f"{item.event_type.replace('_', ' ').title()} on {', '.join(item.entity_ids)}",
+                (
+                    f"{item.event_type.replace('_', ' ').title()} on "
+                    f"{', '.join(item.entity_ids)}"
+                ),
                 EVENT_TACTICS.get(item.event_type, "Unknown"),
             )
             for item in incident.observations
@@ -728,9 +826,9 @@ class TriageAgent:
             expected_loss=assessment.expected_loss,
             risk_loss_score=assessment.risk_loss_score,
             calibration_status=assessment.calibration_status.value,
+            seeded_from_containment=incident.containment_belief is not None,
         )
         return assessment
-
     def propose(
         self,
         incident_id: str,
@@ -933,14 +1031,22 @@ class TriageAgent:
         operational_weight: float = 1.0,
         information_weight: float = 0.2,
     ) -> tuple[ActionProposal, ...]:
-        """Enumerate small bundles under the requested expected-utility objective."""
+        """Maximize expected utility over bundles of at most three actions.
+
+        The search is exhaustive because the competition bundle is deliberately
+        small.  Shared affected dependencies are discounted so overlapping
+        actions cannot claim the same risk reduction independently.
+        """
         candidates = tuple(proposals)
         best: tuple[ActionProposal, ...] = ()
         best_key = (0.0, 0.0, ())
-        for size in range(1, min(3, max_actions) + 1):
+        limit = max(0, min(3, max_actions))
+        for size in range(1, limit + 1):
             for bundle in itertools.combinations(candidates, size):
                 impact = sum(item.operational_impact for item in bundle)
-                if impact > operational_budget or len({item.target for item in bundle}) != len(bundle):
+                if impact > operational_budget:
+                    continue
+                if len({item.target for item in bundle}) != len(bundle):
                     continue
                 reduction = sum(
                     item.expected_risk_reduction
@@ -948,12 +1054,12 @@ class TriageAgent:
                     else item.risk_reduction_score
                     for item in bundle
                 )
-                seen: set[str] = set()
+                seen_dependencies: set[str] = set()
                 overlap = 0
                 for item in bundle:
-                    affected = set(item.affected_dependencies)
-                    overlap += len(affected & seen)
-                    seen.update(affected)
+                    dependencies = set(item.affected_dependencies)
+                    overlap += len(dependencies & seen_dependencies)
+                    seen_dependencies.update(dependencies)
                 reduction *= 1 / (1 + 0.15 * overlap)
                 information = sum(item.information_gain for item in bundle)
                 utility = reduction - operational_weight * impact + information_weight * information
@@ -978,43 +1084,54 @@ class TriageAgent:
     @classmethod
     def _prior_status(cls, incident: IncidentCase) -> CalibrationStatus:
         triage = dict(incident.graph.metadata.get("triage") or {})
-        return cls._calibration_status(triage.get("prior_calibration_status", "unvalidated"))
+        return cls._calibration_status(str(triage.get("prior_calibration_status", "unvalidated")))
 
     @staticmethod
     def _belief_estimate(belief: EntityBelief) -> float:
-        return belief.posterior_mean if belief.posterior_mean is not None else belief.raw_belief_score / 100
+        return (
+            belief.posterior_mean
+            if belief.posterior_mean is not None
+            else belief.raw_belief_score / 100
+        )
 
     @staticmethod
     def _evidence_records(incident: IncidentCase) -> tuple[EvidenceRecord, ...]:
-        non_decaying = {
+        non_decaying_events = {
             "verified_malware",
             "decoy_access",
             "credential_use_after_revocation",
             "cryptographic_integrity_failure",
         }
-        return tuple(
-            EvidenceRecord(
-                id=observation.id,
-                entity_id=entity_id,
-                source=observation.source,
-                event_type=observation.event_type,
-                observed_at=observation.observed_at,
-                correlation_id=observation.correlation_id,
-                polarity=observation.polarity,
-                confidence=observation.confidence,
-                quality=observation.quality,
-                behavioral=observation.behavioral and observation.event_type not in non_decaying,
-                deterministic=observation.deterministic
-                or observation.event_type in {
-                    "credential_use_after_revocation",
-                    "cryptographic_integrity_failure",
-                },
-                explicit_clear=observation.explicit_clear,
-                description=f"{observation.source}:{observation.event_type}",
-            )
-            for observation in incident.observations
-            for entity_id in observation.entity_ids
-        )
+        records: list[EvidenceRecord] = []
+        for observation in incident.observations:
+            for entity_id in observation.entity_ids:
+                records.append(
+                    EvidenceRecord(
+                        id=observation.id,
+                        entity_id=entity_id,
+                        source=observation.source,
+                        event_type=observation.event_type,
+                        observed_at=observation.observed_at,
+                        correlation_id=observation.correlation_id,
+                        polarity=observation.polarity,
+                        confidence=observation.confidence,
+                        quality=observation.quality,
+                        behavioral=(
+                            observation.behavioral
+                            and observation.event_type not in non_decaying_events
+                        ),
+                        deterministic=(
+                            observation.deterministic
+                            or observation.event_type
+                            in {"credential_use_after_revocation", "cryptographic_integrity_failure"}
+                        ),
+                        explicit_clear=observation.explicit_clear,
+                        description=(
+                            f"{observation.source}:{observation.event_type}"
+                        ),
+                    )
+                )
+        return tuple(records)
 
     def _build_hypotheses(
         self,
@@ -1022,40 +1139,54 @@ class TriageAgent:
         beliefs: Mapping[str, EntityBelief],
     ) -> tuple[IncidentHypothesis, ...]:
         candidates = set(incident.initial_alert_entities) | set(incident.candidate_entry_entities)
-        candidates.update(entity for event in incident.observations for entity in event.entity_ids)
+        candidates.update(entity for item in incident.observations for entity in item.entity_ids)
+        hypotheses: list[IncidentHypothesis] = []
         strongest = max((self._belief_estimate(item) for item in beliefs.values()), default=0.0)
         calibrated = all(
-            beliefs[entity].posterior_mean is not None for entity in candidates if entity in beliefs
+            beliefs[entity].posterior_mean is not None
+            for entity in candidates
+            if entity in beliefs
         )
-        hypotheses = [
+        hypotheses.append(
             IncidentHypothesis(
                 "hyp-benign",
                 "Benign or misconfigured activity",
                 tuple(sorted(candidates)),
                 round(100 * (1 - strongest), 2),
                 round(1 - strongest, 6) if calibrated else None,
-                CalibrationStatus.SYNTHETIC_CALIBRATED if calibrated else CalibrationStatus.UNVALIDATED,
+                (
+                    CalibrationStatus.EMPIRICAL
+                    if calibrated
+                    and all(
+                        beliefs[entity].calibration_status is CalibrationStatus.EMPIRICAL
+                        for entity in candidates
+                        if entity in beliefs
+                    )
+                    else CalibrationStatus.SYNTHETIC_CALIBRATED
+                    if calibrated
+                    else CalibrationStatus.UNVALIDATED
+                ),
                 contradicting_evidence=tuple(
                     sorted(
                         {
-                            evidence_id
+                            evidence
                             for entity in candidates
                             if entity in beliefs
-                            for evidence_id in beliefs[entity].supporting_evidence
+                            for evidence in beliefs[entity].supporting_evidence
                         }
                     )
                 ),
             )
-        ]
-        labels = {
+        )
+        label_by_type = {
             "session": "Session likely hijacked; account-owner attribution unknown",
             "token": "Token may be controlled by an unknown actor",
             "credential": "Credential may be abused; owner attribution unknown",
-            "account": "Account abuse; owner intent unknown",
             "device": "Device/process foothold",
             "process": "Process foothold",
             "workload": "Workload identity or runtime foothold",
             "package": "Malicious package or derived-artifact foothold",
+            "account": "Account abuse; owner intent unknown",
             "person": "Person-associated alert; actor attribution unknown",
         }
         for entity_id in sorted(candidates):
@@ -1064,21 +1195,25 @@ class TriageAgent:
                 continue
             node = incident.graph.assets[entity_id]
             entity_type = getattr(node, "resolved_entity_type", node.kind)
+            # Ownership is not attribution.  Do not promote a person from an
+            # account/session alert without direct person-targeted evidence.
             direct_person_evidence = any(
-                event.entity_ids == (entity_id,) for event in incident.observations
+                entity_id in item.entity_ids and len(item.entity_ids) == 1
+                for item in incident.observations
             )
             if entity_type == "person" and not direct_person_evidence:
                 continue
             hypotheses.append(
                 IncidentHypothesis(
                     f"hyp-control-{entity_id}",
-                    labels.get(entity_type, f"Control of {node.name}"),
+                    label_by_type.get(entity_type, f"Control of {node.name}"),
                     (entity_id,),
                     belief.raw_belief_score,
                     belief.posterior_mean,
                     belief.calibration_status,
                     belief.supporting_evidence,
                     belief.contradicting_evidence,
+                    "unknown",
                 )
             )
         return tuple(hypotheses)
@@ -1090,7 +1225,7 @@ class TriageAgent:
         compromise: Mapping[str, float],
     ) -> AttackerKnowledgeBelief:
         candidates = [compromise.get(asset, 0.0) * item.discoverability for asset in item.exposed_by]
-        evidence: list[str] = []
+        observed_exposures: dict[tuple[str, str, str], tuple[float, str]] = {}
         for observation in incident.observations:
             if not set(observation.entity_ids).intersection(item.exposed_by):
                 continue
@@ -1099,15 +1234,26 @@ class TriageAgent:
                 continue
             duration = max(0.0, float(observation.metadata.get("duration_seconds", 300)))
             duration_factor = 1 - math.exp(-duration / 300)
-            candidates.append(observation.confidence * duration_factor)
-            evidence.append(observation.id)
+            exposure = observation.confidence * observation.quality * duration_factor
+            window = int(observation.observed_at.timestamp()) // (5 * 60)
+            correlation_group = (
+                f"correlation:{observation.correlation_id}"
+                if observation.correlation_id
+                else f"window:{window}"
+            )
+            group = (observation.source, observation.event_type, correlation_group)
+            previous = observed_exposures.get(group)
+            if previous is None or exposure > previous[0]:
+                observed_exposures[group] = (exposure, observation.id)
+        candidates.extend(value for value, _ in observed_exposures.values())
+        evidence = sorted(observation_id for _, observation_id in observed_exposures.values())
         return AttackerKnowledgeBelief(
             item.id,
             item.kind,
             item.subject,
             round(self._noisy_or(candidates), 6),
-            ValidityState.VALID,
-            tuple(sorted(evidence)),
+            incident.knowledge_validity.get(item.id, ValidityState.VALID),
+            tuple(evidence),
             item.exposed_by,
         )
 
@@ -1144,7 +1290,11 @@ class TriageAgent:
         control = assessment.entity_control_beliefs.get(belief_entity_id)
         control_estimate = self._belief_estimate(control) if control else 0.0
         importance = business_impact.get(belief.subject, 50.0) / 100
-        planning_loss = assessment.expected_loss or assessment.risk_loss_score
+        planning_loss = (
+            assessment.expected_loss
+            if assessment.expected_loss is not None
+            else assessment.risk_loss_score
+        )
         reduction = min(
             planning_loss,
             control_estimate * belief.learned_probability * importance * effectiveness * 100,
@@ -1212,7 +1362,9 @@ class TriageAgent:
         self, incident: IncidentCase, assessment: Assessment
     ) -> list[ActionProposal]:
         proposals: dict[tuple[str, str], ActionProposal] = {}
-        origins = set(incident.initial_alert_entities) | set(incident.candidate_entry_entities)
+        origins = set(incident.initial_alert_entities) | set(
+            incident.candidate_entry_entities
+        )
         origins.update(
             entity_id
             for entity_id, belief in assessment.entity_control_beliefs.items()
@@ -1223,14 +1375,21 @@ class TriageAgent:
                 ControlState.CONFIRMED_COMPROMISED,
             }
         )
-        planning_loss = assessment.expected_loss or assessment.risk_loss_score
+        planning_loss = (
+            assessment.expected_loss
+            if assessment.expected_loss is not None
+            else assessment.risk_loss_score
+        )
         for origin in sorted(origins):
             if origin not in incident.graph.assets:
                 continue
             control = assessment.entity_control_beliefs.get(origin)
             control_estimate = self._belief_estimate(control) if control else 0.0
-            for action in incident.graph.containment_actions(origin, limit=3):
+            for action in incident.graph.path_coverage_actions(origin, limit=3):
                 target = str(action["target"])
+                edge = (str(action["source"]), target)
+                if edge in incident.active_cut_edges:
+                    continue
                 reduction = (
                     planning_loss
                     * float(action["coverage_percent"])
@@ -1243,7 +1402,9 @@ class TriageAgent:
                     action_type="microsegment_edge",
                     target=f"{action['source']}->{target}",
                     explanation=str(
-                        action.get("reason") or action.get("description") or action["action"]
+                        action.get("reason")
+                        or action.get("action")
+                        or f"Block the directed edge {action['source']}->{target}."
                     ),
                     evidence_ids=tuple(
                         item.id
@@ -1252,25 +1413,37 @@ class TriageAgent:
                     ),
                     reduction=reduction,
                     information_gain=0.01,
-                    operational_impact=min(1.0, float(action["disruption_cost"]) / 5),
+                    operational_impact=min(
+                        1.0,
+                        float(action["disruption_cost"]) / 5,
+                    ),
                     dependencies=self._affected_dependencies(incident.graph, target),
                     preconditions=(
                         "evidence preserved before execution",
                         "authenticated analyst approval",
                         "telemetry route preserved",
                     ),
-                    dry_run=f"Remove only the modeled {action['source']} to {target} attack edge.",
+                    dry_run=(
+                        f"Remove only the modeled {action['source']} to {target} "
+                        "attack edge."
+                    ),
                     reversible=True,
                     ttl_seconds=3600,
                     rollback="Remove the temporary deny rule after verification.",
-                    verification_query=f"confirm blocked attempts from {action['source']} to {target}",
+                    verification_query=(
+                        f"confirm blocked attempts from {action['source']} to {target}"
+                    ),
                     belief_entity_id=origin,
                 )
                 key = (str(action["source"]), target)
-                if key not in proposals or proposal.risk_reduction_score > proposals[key].risk_reduction_score:
+                current = proposals.get(key)
+                if (
+                    current is None
+                    or proposal.risk_reduction_score
+                    > current.risk_reduction_score
+                ):
                     proposals[key] = proposal
         return list(proposals.values())
-
     def _information_proposals(
         self,
         incident: IncidentCase,
@@ -1304,7 +1477,9 @@ class TriageAgent:
                     assessment,
                     action_type=action_type,
                     target=entity_id,
-                    explanation="Reduce uncertainty before disruptive containment while retaining benign and malicious hypotheses.",
+                    explanation=(
+                        "Reduce uncertainty before disruptive containment; retain both benign and malicious hypotheses."
+                    ),
                     evidence_ids=belief.supporting_evidence,
                     reduction=0.0,
                     information_gain=self._binary_entropy(self._belief_estimate(belief)),
@@ -1450,18 +1625,29 @@ class TriageAgent:
         proposals.sort(
             key=lambda item: (
                 -item.utility,
-                item.risk_score_after,
+                (
+                    item.expected_loss_after
+                    if item.expected_loss_after is not None
+                    else item.risk_score_after
+                ),
                 -item.information_gain,
                 item.operational_impact,
                 item.id,
             )
         )
-        best = proposals[0].risk_score_after
+        def residual(item: ActionProposal) -> float:
+            return (
+                item.expected_loss_after
+                if item.expected_loss_after is not None
+                else item.risk_score_after
+            )
+
+        best = residual(proposals[0])
         threshold = best * 1.05 if best > 0 else 0
-        near = [item for item in proposals if item.risk_score_after <= threshold]
-        rest = [item for item in proposals if item.risk_score_after > threshold]
+        near = [item for item in proposals if residual(item) <= threshold]
+        rest = [item for item in proposals if residual(item) > threshold]
         near.sort(key=lambda item: (-item.information_gain, not item.reversible, item.operational_impact, item.id))
-        rest.sort(key=lambda item: (item.risk_score_after, -item.information_gain, item.operational_impact, item.id))
+        rest.sort(key=lambda item: (residual(item), -item.information_gain, item.operational_impact, item.id))
         return near + rest
 
     @staticmethod
@@ -1473,6 +1659,8 @@ class TriageAgent:
         if not proposal.disruptive:
             return True
         if not proposal.reversible:
+            # Keep blocked recovery plans visible, but execution will reject
+            # them and the UI labels their unmet precondition.
             return True
         if proposal.calibration_status is CalibrationStatus.UNVALIDATED:
             return False
@@ -1481,26 +1669,32 @@ class TriageAgent:
             and proposal.uncertainty_width > policy.wide_interval_threshold
         ):
             return False
+
         target_id = proposal.target.split("->", 1)[-1]
         node = incident.graph.assets.get(target_id)
         if (
             proposal.action_type in {"isolate_host", "quarantine_workload", "shutdown_service"}
             and node is not None
             and (
-                node.kind
-                in {"identity_service", "database", "security_control", "dns", "logging", "control_plane"}
+                node.kind in {
+                    "identity_service",
+                    "database",
+                    "security_control",
+                    "network",
+                    "dns",
+                    "logging",
+                    "control_plane",
+                }
                 or node.metadata.get("shared_critical_service")
             )
         ):
             return False
-        if proposal.lower_control_bound is None:
+        lower = proposal.lower_control_bound
+        if lower is None:
             return False
-        threshold = (
-            policy.host_lower_bound_gate
-            if proposal.action_type in {"isolate_host", "quarantine_workload"}
-            else policy.session_lower_bound_gate
-        )
-        return proposal.lower_control_bound >= threshold
+        if proposal.action_type in {"isolate_host", "quarantine_workload"}:
+            return lower >= policy.host_lower_bound_gate
+        return lower >= policy.session_lower_bound_gate
 
     @staticmethod
     def _set_belief_validity(
@@ -1508,15 +1702,23 @@ class TriageAgent:
         target: str,
         validity: ValidityState,
     ) -> None:
+        matching_ids = {
+            item.id
+            for item in incident.knowledge_items
+            if item.id == target or item.subject == target
+        }
+        for item_id in matching_ids:
+            incident.knowledge_validity[item_id] = validity
         assessment = incident.latest_assessment
         if assessment is None:
             return
         beliefs = tuple(
-            replace(item, validity=validity) if item.subject == target else item
+            replace(item, validity=validity)
+            if item.item_id in matching_ids
+            else item
             for item in assessment.beliefs
         )
         incident.latest_assessment = replace(assessment, beliefs=beliefs)
-
     def _apply_verified_effect(
         self,
         incident: IncidentCase,
@@ -1645,11 +1847,22 @@ def default_knowledge_items(graph: ContainmentGraph) -> tuple[KnowledgeItem, ...
     )
 
 
-def incident_from_graph(graph: ContainmentGraph, *, incident_id: str | None = None) -> IncidentCase:
-    """Build a replayable incident from a scenario's optional ``triage`` fixture."""
+def incident_from_graph(
+    graph: ContainmentGraph,
+    *,
+    incident_id: str | None = None,
+    detected_entity: str | None = None,
+    containment_belief: IncidentBelief | None = None,
+    containment_plan: ContainmentPlan | None = None,
+    graph_revision: str | None = None,
+) -> IncidentCase:
+    """Build a replayable incident and retain pre-containment model context."""
     triage = dict(graph.metadata.get("triage") or {})
     identifier = incident_id or f"incident-{graph.metadata.get('id', 'scenario')}"
-    catalog = tuple(KnowledgeItem.from_dict(item) for item in triage.get("knowledge_items", ()))
+    catalog = tuple(
+        KnowledgeItem.from_dict(item)
+        for item in triage.get("knowledge_items", ())
+    )
     profiles = tuple(
         SensorProfile(
             source=str(item["source"]),
@@ -1658,7 +1871,9 @@ def incident_from_graph(graph: ContainmentGraph, *, incident_id: str | None = No
             false_positives=int(item.get("false_positives", 0)),
             true_negatives=int(item.get("true_negatives", 0)),
             false_negatives=int(item.get("false_negatives", 0)),
-            calibration_status=str(item.get("calibration_status", "unvalidated")),
+            calibration_status=str(
+                item.get("calibration_status", "unvalidated")
+            ),
             model_version=str(item.get("model_version", "sensor-v1")),
         )
         for item in triage.get("sensor_profiles", ())
@@ -1669,22 +1884,48 @@ def incident_from_graph(graph: ContainmentGraph, *, incident_id: str | None = No
             return (value,)
         return tuple(str(item) for item in value)
 
-    default_alert = graph.metadata.get(
-        "default_detected",
-        graph.metadata.get("default_compromised", next(iter(graph.assets))),
+    default_detected = str(
+        detected_entity
+        or graph.metadata.get("default_detected")
+        or graph.metadata.get("default_compromised")
+        or next(iter(graph.assets))
     )
-    initial_alert_entities = entity_list(
-        triage.get(
-            "initial_alert_entities",
-            graph.metadata.get("initial_alert_entities", (default_alert,)),
+    initial_alert_entities = (
+        (default_detected,)
+        if detected_entity is not None
+        else entity_list(
+            triage.get(
+                "initial_alert_entities",
+                graph.metadata.get("initial_alert_entities", (default_detected,)),
+            )
         )
     )
-    candidate_entry_entities = entity_list(
-        triage.get("candidate_entry_entities", initial_alert_entities)
-    )
-    unknown = (set(initial_alert_entities) | set(candidate_entry_entities)) - set(graph.assets)
+    if "candidate_entry_entities" in triage:
+        candidate_entry_entities = entity_list(triage["candidate_entry_entities"])
+    elif containment_belief is not None:
+        candidate_entry_entities = tuple(
+            entity_id
+            for entity_id, probability in sorted(
+                containment_belief.entry_probability.items(),
+                key=lambda item: (-item[1], item[0]),
+            )
+            if probability >= 0.01
+        )
+    else:
+        candidate_entry_entities = initial_alert_entities
+
+    unknown = (
+        set(initial_alert_entities) | set(candidate_entry_entities)
+    ) - set(graph.assets)
     if unknown:
-        raise ValueError(f"incident fixture references unknown alert entities: {sorted(unknown)}")
+        raise ValueError(
+            f"incident fixture references unknown alert entities: {sorted(unknown)}"
+        )
+    graph_payload = json.dumps(
+        graph.to_dict(),
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
     incident = IncidentCase(
         id=identifier,
         graph=graph,
@@ -1692,8 +1933,18 @@ def incident_from_graph(graph: ContainmentGraph, *, incident_id: str | None = No
         initial_alert_entities=initial_alert_entities,
         candidate_entry_entities=candidate_entry_entities,
         sensor_profiles=profiles,
+        containment_belief=containment_belief,
+        containment_plan=containment_plan,
+        graph_revision=str(
+            graph_revision
+            or graph.metadata.get("revision")
+            or graph.metadata.get("updated_at")
+            or "fixture"
+        ),
+        graph_snapshot_sha256=hashlib.sha256(graph_payload).hexdigest(),
     )
     incident.integrity_findings.extend(
-        DataIntegrityFinding.from_dict(item) for item in triage.get("integrity_findings", ())
+        DataIntegrityFinding.from_dict(item)
+        for item in triage.get("integrity_findings", ())
     )
     return incident

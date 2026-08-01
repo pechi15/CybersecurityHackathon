@@ -19,6 +19,5 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
-      - run: pip install -r requirements-dev.txt
-      - run: pip install -e . --no-deps
+      - run: pip install -e ".[dashboard,supabase,modal,dev]"
       - run: pytest -q

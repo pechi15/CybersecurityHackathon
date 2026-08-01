@@ -41,6 +41,9 @@ ATTACK_RELATIONSHIPS = {
     "trusts",
 }
 
+# Operational dependencies are intentionally kept out of the attack graph.
+# Every edge follows the convention consumer -> provider.  Consequently, the
+# services affected by a provider outage are its ancestors, not descendants.
 OPERATIONAL_DEPENDENCY_RELATIONSHIPS = {
     "depends_on",
     "hosted_on",
@@ -88,9 +91,10 @@ class ContainmentGraph:
                 raise ValueError(f"Unknown endpoint in edge {edge.source} -> {edge.target}")
             self.graph.add_edge(edge.source, edge.target, relationship=edge)
 
-        # Purpose-specific views prevent an operational dependency from being
-        # traversed as attacker movement. The compatibility graph retains every
-        # typed relationship.
+        # Keep purpose-built views so attack traversal can never accidentally
+        # treat an availability dependency as evidence of attacker movement (or
+        # vice versa).  ``self.graph`` remains the compatibility view containing
+        # every typed relationship.
         self._dependency_graph = nx.DiGraph()
         self._dependency_graph.add_nodes_from(self.assets)
         self._attack_graph = nx.DiGraph()
@@ -137,16 +141,26 @@ class ContainmentGraph:
         }
 
     def dependency_graph(self) -> nx.DiGraph:
-        """Return a copy of the consumer -> provider operational graph."""
+        """Return the operational graph using consumer -> provider semantics.
+
+        The returned graph is a copy so callers cannot mutate the model's
+        internal dependency view.
+        """
 
         return self._dependency_graph.copy()
 
+    # A descriptive alias for callers which want to make the distinction from
+    # the attack graph explicit.
     operational_dependency_graph = dependency_graph
 
     def operational_dependents(
         self, provider_id: str, *, include_provider: bool = False
     ) -> set[str]:
-        """Return consumers affected by an outage of ``provider_id``."""
+        """Return consumers affected by an outage of ``provider_id``.
+
+        Because dependencies point from consumer to provider, reverse impact is
+        represented by ancestors in the dependency graph.
+        """
 
         if provider_id not in self.assets:
             raise KeyError(f"Unknown provider node: {provider_id}")
@@ -162,7 +176,7 @@ class ContainmentGraph:
         *,
         include_provider: bool = True,
     ) -> dict[str, Any]:
-        """Calculate provider outage impact exactly once per affected entity."""
+        """Calculate provider outage impact once for each affected entity."""
 
         impact_by_entity = (
             self.business_impact_scores() if impacts is None else impacts
@@ -265,6 +279,8 @@ class ContainmentGraph:
 
     @staticmethod
     def _explicit_attack_likelihood(node: AssetNode) -> float | None:
+        """Read a first-class or metadata likelihood without requiring it."""
+
         value = getattr(node, "attack_likelihood", None)
         if value is None:
             value = node.metadata.get("attack_likelihood")
@@ -494,6 +510,7 @@ class ContainmentGraph:
                 f"maximum {max_age_seconds:.0f}s)"
             )
 
+    # More natural spelling for policy code.
     assert_fresh_snapshot = require_fresh_snapshot
 
     def incident_paths(
@@ -538,7 +555,251 @@ class ContainmentGraph:
             "importance_at_risk": round(sum(importance[node_id] for node_id in reachable), 1),
         }
 
-    def containment_actions(self, compromised_id: str, limit: int = 5) -> list[dict[str, Any]]:
+    @staticmethod
+    def _normalise_kind(kind: str) -> str:
+        return kind.strip().lower().replace("-", "_").replace(" ", "_")
+
+    def _is_critical_service(self, node_id: str) -> bool:
+        node = self.assets[node_id]
+        kind = self._normalise_kind(node.kind)
+        name_and_id = f"{node.id} {node.name}".lower().replace("-", "_")
+        explicit = node.metadata.get("critical_shared_service")
+        if explicit is not None:
+            return bool(explicit)
+        return (
+            kind in CRITICAL_SERVICE_KINDS
+            or "control_plane" in kind
+            or "control_plane" in name_and_id
+            or "identity_provider" in name_and_id
+            or "dns" in name_and_id
+            or "logging" in name_and_id
+        )
+
+    @staticmethod
+    def _action_type(relationship: Relationship) -> str:
+        description = relationship.description.lower()
+        if "session" in description:
+            return "revoke_session"
+        if "token" in description:
+            return "revoke_token"
+        if any(word in description for word in ("credential", "role", "service account")):
+            return "restrict_credential"
+        if "pause" in description:
+            return "pause_integration"
+        return "block_connection"
+
+    def _containment_candidates(
+        self, paths: list[list[str]]
+    ) -> list[dict[str, Any]]:
+        """Build edge-scoped actions with their exact path-coverage sets."""
+        edge_usage: dict[tuple[str, str], set[int]] = {}
+        for index, path in enumerate(paths):
+            for source, target in zip(path, path[1:]):
+                edge_usage.setdefault((source, target), set()).add(index)
+        impacts = self.business_impact_scores()
+        attack_graph = self.attack_graph()
+        actions: list[dict[str, Any]] = []
+        for (source, target), path_indexes in edge_usage.items():
+            relationship: Relationship = attack_graph[source][target]["relationship"]
+            if not relationship.blockable:
+                continue
+            protected_targets = {
+                paths[index][-1] for index in path_indexes
+            }
+            protected_impact = sum(impacts[node_id] for node_id in protected_targets)
+            coverage = len(path_indexes) / len(paths)
+            action_type = self._action_type(relationship)
+            target_is_critical = self._is_critical_service(target)
+            # Edge-scoped token/session/credential controls remain eligible even
+            # when their provider is critical.  A global node shutdown/isolation
+            # is never generated by this engine and is explicitly denied here if
+            # a future candidate introduces it.
+            scoped_identity_control = action_type in {
+                "restrict_credential",
+                "revoke_session",
+                "revoke_token",
+            }
+            automatic_allowed = not (
+                target_is_critical and not scoped_identity_control
+            )
+            value = (coverage * protected_impact) / relationship.disruption_cost
+            actions.append(
+                {
+                    "action": f"Block {source} -> {target}",
+                    "action_type": action_type,
+                    "scope": "edge",
+                    "source": source,
+                    "target": target,
+                    "relationship": relationship.relationship,
+                    "protocol": relationship.protocol,
+                    "paths_blocked": len(path_indexes),
+                    "total_paths": len(paths),
+                    "coverage_percent": round(coverage * 100, 1),
+                    "disruption_cost": relationship.disruption_cost,
+                    "score": round(value, 2),
+                    "reason": relationship.description
+                    or "Interrupts a modeled attack path",
+                    "target_is_critical_service": target_is_critical,
+                    "automatic_allowed": automatic_allowed,
+                    "requires_human_approval": True,
+                    "_path_indexes": path_indexes,
+                }
+            )
+        return actions
+
+    @staticmethod
+    def _public_action(action: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in action.items() if not key.startswith("_")}
+
+    def path_coverage_actions(
+        self,
+        compromised_id: str,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Select nonredundant, edge-scoped actions by marginal path coverage.
+
+        This compatibility API still returns individual actions.  Unlike an
+        independent edge ranking, each selected action must block at least one
+        path not already covered by an earlier action.
+        """
+
+        if limit <= 0:
+            return []
+        paths = self.incident_paths(compromised_id)
+        if not paths:
+            return []
+        remaining = self._containment_candidates(paths)
+        uncovered = set(range(len(paths)))
+        selected: list[dict[str, Any]] = []
+        while remaining and uncovered and len(selected) < limit:
+            ranked: list[tuple[float, float, str, dict[str, Any], set[int]]] = []
+            for action in remaining:
+                marginal = set(action["_path_indexes"]) & uncovered
+                if not marginal:
+                    continue
+                marginal_score = len(marginal) / float(action["disruption_cost"])
+                ranked.append(
+                    (
+                        marginal_score,
+                        float(action["score"]),
+                        str(action["action"]),
+                        action,
+                        marginal,
+                    )
+                )
+            if not ranked:
+                break
+            _, _, _, choice, marginal = max(
+                ranked, key=lambda item: (item[0], item[1], item[2])
+            )
+            public = self._public_action(choice)
+            public["marginal_paths_blocked"] = len(marginal)
+            selected.append(public)
+            uncovered -= marginal
+            remaining.remove(choice)
+        return selected
+
+    def path_coverage_action_bundle(
+        self,
+        compromised_ids: str | Iterable[str],
+        *,
+        max_actions: int = 3,
+        operational_budget: float = 1.5,
+        allow_critical_service_actions: bool = False,
+        require_fresh_snapshot: bool = False,
+        snapshot_max_age_seconds: float = 3600,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return the best nonredundant edge-action bundle within constraints.
+
+        Coverage is unioned before scoring, so overlapping paths and duplicate
+        protected assets are not counted twice.  At most three actions are
+        permitted.  Global critical-service actions are excluded; the only
+        critical-target actions eligible by default are scoped credential,
+        token, or session controls.
+        """
+
+        if require_fresh_snapshot:
+            self.require_fresh_snapshot(snapshot_max_age_seconds, now=now)
+        if max_actions < 1:
+            return []
+        if operational_budget < 0:
+            raise ValueError("operational_budget must be non-negative")
+        max_actions = min(max_actions, 3)
+        origins = (
+            [compromised_ids]
+            if isinstance(compromised_ids, str)
+            else list(compromised_ids)
+        )
+        paths: list[list[str]] = []
+        seen_paths: set[tuple[str, ...]] = set()
+        for origin in origins:
+            for path in self.incident_paths(origin):
+                key = tuple(path)
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    paths.append(path)
+        if not paths:
+            return []
+
+        candidates = self._containment_candidates(paths)
+        if not allow_critical_service_actions:
+            candidates = [
+                action for action in candidates if action["automatic_allowed"]
+            ]
+        if not candidates:
+            return []
+
+        impacts = self.business_impact_scores()
+        best: tuple[
+            tuple[float, int, float, int, tuple[str, ...]],
+            tuple[dict[str, Any], ...],
+        ] | None = None
+        for size in range(1, min(max_actions, len(candidates)) + 1):
+            for bundle in combinations(candidates, size):
+                cost = sum(float(action["disruption_cost"]) for action in bundle)
+                if cost > operational_budget:
+                    continue
+                # Every action must uniquely cover something; serial cuts of the
+                # exact same paths are operationally redundant.
+                if size > 1 and any(
+                    not (
+                        set(action["_path_indexes"])
+                        - set().union(
+                            *(
+                                set(other["_path_indexes"])
+                                for other in bundle
+                                if other is not action
+                            )
+                        )
+                    )
+                    for action in bundle
+                ):
+                    continue
+                covered = set().union(
+                    *(set(action["_path_indexes"]) for action in bundle)
+                )
+                protected_targets = {paths[index][-1] for index in covered}
+                protected = sum(impacts[target] for target in protected_targets)
+                names = tuple(sorted(str(action["action"]) for action in bundle))
+                rank = (protected, len(covered), -cost, -size, names)
+                if best is None or rank > best[0]:
+                    best = (rank, bundle)
+
+        if best is None:
+            return []
+        chosen = sorted(
+            best[1], key=lambda action: (-float(action["score"]), action["action"])
+        )
+        return [self._public_action(action) for action in chosen]
+
+    path_coverage_bundle = path_coverage_action_bundle
+
+    def containment_actions(
+        self,
+        compromised_id: str,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
         """Compatibility wrapper around the unified joint containment planner."""
         from .containment_planner import ContainmentPlanner
 
@@ -559,29 +820,12 @@ class ContainmentGraph:
         for row in rows:
             row["coverage_percent"] = round(plan.containment_coverage * 100, 1)
             row["risk_reduction_percent"] = round(plan.risk_reduction_percent, 1)
-            row["score"] = round(plan.risk_reduction / max(plan.operational_impact, 1e-9), 2)
+            row["score"] = round(
+                plan.risk_reduction / max(plan.operational_impact, 1e-9),
+                2,
+            )
             row["disruption_cost"] = row.pop("operational_impact")
         return rows[:limit]
-
-    @staticmethod
-    def _normalise_kind(kind: str) -> str:
-        return kind.strip().lower().replace("-", "_").replace(" ", "_")
-
-    def _is_critical_service(self, node_id: str) -> bool:
-        node = self.assets[node_id]
-        explicit = node.metadata.get("critical_shared_service")
-        if explicit is not None:
-            return bool(explicit)
-        kind = self._normalise_kind(node.kind)
-        name_and_id = f"{node.id} {node.name}".lower().replace("-", "_")
-        return (
-            kind in CRITICAL_SERVICE_KINDS
-            or "control_plane" in kind
-            or "control_plane" in name_and_id
-            or "identity_provider" in name_and_id
-            or "dns" in name_and_id
-            or "logging" in name_and_id
-        )
 
     def _automatic_action_allowed(self, action: Any) -> bool:
         """Deny global critical-service isolation while allowing scoped cuts."""

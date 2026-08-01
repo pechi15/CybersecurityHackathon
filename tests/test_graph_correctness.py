@@ -113,6 +113,7 @@ def test_expected_asset_loss_counts_each_controlled_entity_once() -> None:
     )
 
     assert loss == 60
+    # An unvalidated raw score is not silently re-labelled as a probability.
     assert graph.expected_asset_loss(
         {"api": {"raw_score": 99, "posterior_mean": None}}, impacts={"api": 40}
     ) == 0
@@ -136,8 +137,8 @@ def test_stale_or_missing_snapshot_refuses_high_confidence_decision() -> None:
         missing.require_fresh_snapshot(3600, now=now)
 
 
-def test_bundle_prefers_scoped_session_control_over_critical_service_action() -> None:
-    graph = ContainmentGraph(
+def _critical_service_graph() -> ContainmentGraph:
+    return ContainmentGraph(
         [
             _node("session", kind="session"),
             _node("gateway", kind="network"),
@@ -165,6 +166,9 @@ def test_bundle_prefers_scoped_session_control_over_critical_service_action() ->
         ],
     )
 
+
+def test_bundle_prefers_scoped_session_control_over_critical_service_action() -> None:
+    graph = _critical_service_graph()
     bundle = graph.containment_action_bundle(
         "session", max_actions=3, operational_budget=1.5
     )
@@ -174,6 +178,18 @@ def test_bundle_prefers_scoped_session_control_over_critical_service_action() ->
     assert bundle[0]["target"] == "gateway"
     assert bundle[0]["automatic_allowed"] is True
     assert all(action.get("target") != "database" for action in bundle)
+
+
+def test_path_coverage_bundle_prefers_scoped_session_control() -> None:
+    bundle = _critical_service_graph().path_coverage_action_bundle(
+        "session", max_actions=3, operational_budget=1.5
+    )
+
+    assert len(bundle) == 1
+    assert bundle[0]["action_type"] == "revoke_session"
+    assert bundle[0]["target"] == "gateway"
+    assert bundle[0]["automatic_allowed"] is True
+    assert all(action["target"] != "database" for action in bundle)
 
 
 def test_separate_views_preserve_success_probability_and_quarantine_cost() -> None:
@@ -193,4 +209,3 @@ def test_separate_views_preserve_success_probability_and_quarantine_cost() -> No
     assert selected is relationship
     assert selected.success_probability == pytest.approx(0.73)
     assert graph.assets["target"].operational_quarantine_cost == pytest.approx(2.75)
-
