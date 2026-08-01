@@ -6,6 +6,24 @@ Cybersecurity Containment Graph is an incident-response decision-support system 
 
 The project combines asset topology, importance scoring, probabilistic attacker behavior, Bayesian intrusion inference, and impact-aware containment planning in one Python codebase. The Streamlit dashboard makes the result inspectable; it does not automatically enforce a network change.
 
+## Project Olympus narrative
+
+The dashboard presents the defensive workflow as one command system:
+
+- **Project Olympus — the Realm:** the cloud-security control plane and incident
+  command view that maintains system context, evidence gates, and human authority.
+- **Themis — the Triage Agent:** the impartial judge that weighs redacted
+  telemetry against the Bayesian belief, prioritizes uncertainty, and issues
+  evidence-linked response proposals.
+- **Athena — the Protection Agent:** the tactical defender that turns Themis's
+  verdict into reversible containment plans, dry runs, rollback instructions,
+  and verification steps.
+
+The mythology is presentation, not additional autonomy. Themis produces
+decision-support rankings rather than calibrated execution probabilities.
+Athena remains simulation-only by default and cannot act before evidence
+preservation, containment verification, and authenticated human approval.
+
 ## What the system does
 
 Given a directed infrastructure graph and an alert location, the system:
@@ -78,7 +96,7 @@ The dashboard starts with a flagship enterprise incident and includes smaller fo
 - **Balanced** weighs security and continuity evenly;
 - **Protect operations** requires stronger risk reduction before selecting disruptive controls.
 
-Attacker temperature `τ`, entry lookback, telemetry delay, and planning horizon remain available under **Advanced model settings**. The professional light interface leads with the recommended response. Its network view layers directed attack flow from left to right, uses infrastructure-specific node shapes, wraps asset names, separates parallel links, colors nodes by inferred compromise probability, and marks selected quarantines and cuts. The compact default suppresses routine relationship labels and residual percentages while retaining them on hover; **Show full graph annotations** restores every label when needed. Long attack chains are compacted into at most nine visual columns, telemetry sinks are placed after their sources, and navigation controls support pan, zoom, and fit. The default decision overlay maps numbered `D1`, `D2`, and subsequent operations to their exact nodes or edges, highlights attacker-reachable residual routes, and marks assets whose baseline reachability the decision removes. An optional dashed boundary groups every connected, fully contained segment: quarantined assets plus assets whose modeled reachability falls from a material baseline probability to zero after the decision. A separate blue available-service mesh encloses managed, non-quarantined assets and uses a low-crossing spanning backbone, making operational continuity distinct from residual attacker reachability. Analysts can switch between the decision view, only the complete contained or blocked segment, the services and relationships that remain operational, and the residual attack graph; these display filters never change the plan. The **Decision model** panel documents the implemented equations, their variables, bounded-optimality scope, calibration limits, and a live trace of the inputs and objective behind the current recommendation. Switching datasets rebuilds the topology and posterior; response settings remain in place, while an alert node that does not exist in the new graph resets to that dataset's default.
+Attacker temperature `τ`, entry lookback, telemetry delay, and planning horizon remain available under **Advanced model settings**. The Olympus command interface leads with the Realm, Themis, and Athena responsibilities before the recommended response. Its network view layers directed attack flow from left to right, uses infrastructure-specific node shapes, wraps asset names, separates parallel links, colors nodes by inferred compromise probability, and marks selected quarantines and cuts. The compact default suppresses routine relationship labels and residual percentages while retaining them on hover; **Show full graph annotations** restores every label when needed. Long attack chains are compacted into at most nine visual columns, telemetry sinks are placed after their sources, and navigation controls support pan, zoom, and fit. The default decision overlay maps numbered `D1`, `D2`, and subsequent operations to their exact nodes or edges, highlights attacker-reachable residual routes, and marks assets whose baseline reachability the decision removes. An optional dashed boundary groups every connected, fully contained segment: quarantined assets plus assets whose modeled reachability falls from a material baseline probability to zero after the decision. A separate blue available-service mesh encloses managed, non-quarantined assets and uses a low-crossing spanning backbone, making operational continuity distinct from residual attacker reachability. Analysts can switch between the decision view, only the complete contained or blocked segment, the services and relationships that remain operational, and the residual attack graph; these display filters never change the plan. The **Decision model** panel documents the implemented equations, their variables, bounded-optimality scope, calibration limits, and a live trace of the inputs and objective behind the current recommendation. Switching datasets rebuilds the topology and posterior; response settings remain in place, while an alert node that does not exist in the new graph resets to that dataset's default.
 
 ## Included demonstration datasets
 
