@@ -11,6 +11,7 @@ from src import supabase_store as store_module
 from src.supabase_store import (
     SupabaseConfigurationError,
     SupabaseGraphStore,
+    normalize_supabase_url,
     scenario_ids,
     supabase_credentials,
     supabase_workspace_id,
@@ -175,7 +176,7 @@ def test_credentials_and_workspace_configuration_are_trimmed_and_required(
         SimpleNamespace(create_client=create_client),
     )
     values = {
-        "SUPABASE_URL": " https://example.supabase.co ",
+        "SUPABASE_URL": " https://example.supabase.co/rest/v1/ ",
         "SUPABASE_SECRET_KEY": " sb_secret_current ",
         "SUPABASE_SERVICE_ROLE_KEY": "legacy-ignored",
         "SUPABASE_WORKSPACE_ID": " workspace-a ",
@@ -200,6 +201,22 @@ def test_credentials_and_workspace_configuration_are_trimmed_and_required(
         supabase_workspace_id({"SUPABASE_URL": "url", "SUPABASE_SECRET_KEY": "key"})
     with pytest.raises(SupabaseConfigurationError, match="must not be empty"):
         SupabaseGraphStore("url", "key", "   ", client=fake_client)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("https://db.example.supabase.co", "database host"),
+        ("https://example.supabase.co/auth/v1", "without an API path"),
+        ("example.supabase.co", "project URL"),
+    ],
+)
+def test_supabase_url_rejects_non_project_origins(
+    value: str,
+    message: str,
+) -> None:
+    with pytest.raises(SupabaseConfigurationError, match=message):
+        normalize_supabase_url(value)
 
 
 def test_asset_and_relationship_rows_round_trip_model_fields(

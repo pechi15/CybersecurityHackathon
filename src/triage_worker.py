@@ -298,7 +298,9 @@ class SupabaseTriageQueue:
             from supabase import create_client
         except ImportError as exc:  # pragma: no cover - optional dependency
             raise RuntimeError("install the Supabase optional dependency") from exc
-        return cls(create_client(url, key), worker_id)
+        from .supabase_store import normalize_supabase_url
+
+        return cls(create_client(normalize_supabase_url(url), key), worker_id)
 
     def _rpc(self, name: str, params: Mapping[str, Any]) -> Any:
         return self.client.rpc(name, dict(params)).execute().data

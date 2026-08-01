@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 from dataclasses import asdict
 from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit, urlunsplit
 
 from .graph_engine import ContainmentGraph
 from .models import AssetNode, Relationship
@@ -27,6 +28,27 @@ def _setting(values: Mapping[str, Any], name: str) -> str:
     return str(value).strip() if value is not None else ""
 
 
+def normalize_supabase_url(value: str) -> str:
+    """Return a project origin, accepting a pasted ``/rest/v1`` endpoint."""
+    parsed = urlsplit(str(value).strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise SupabaseConfigurationError(
+            "SUPABASE_URL must be a project URL such as "
+            "https://YOUR_PROJECT_REF.supabase.co."
+        )
+    if (parsed.hostname or "").lower().startswith("db."):
+        raise SupabaseConfigurationError(
+            "SUPABASE_URL must use the project API host, not the db.* database host."
+        )
+    path = parsed.path.rstrip("/")
+    if path not in {"", "/rest/v1"} or parsed.query or parsed.fragment:
+        raise SupabaseConfigurationError(
+            "SUPABASE_URL must be the project base URL, without an API path, "
+            "query, or fragment."
+        )
+    return urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
+
+
 def supabase_credentials(
     values: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
@@ -42,7 +64,7 @@ def supabase_credentials(
             "Set SUPABASE_URL and SUPABASE_SECRET_KEY "
             "(or legacy SUPABASE_SERVICE_ROLE_KEY)."
         )
-    return url, key
+    return normalize_supabase_url(url), key
 
 
 def supabase_workspace_id(values: Mapping[str, Any] | None = None) -> str:
@@ -73,7 +95,7 @@ class SupabaseGraphStore:
                 raise SupabaseConfigurationError(
                     "Install persistence support with `pip install -e '.[supabase]'`."
                 ) from exc
-            client = create_client(url, key)
+            client = create_client(normalize_supabase_url(url), key)
         self.client = client
         self.workspace_id = workspace_id.strip()
 
