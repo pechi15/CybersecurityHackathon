@@ -88,7 +88,9 @@ create table if not exists public.incidents (
   id uuid primary key default gen_random_uuid(),
   workspace_id uuid not null,
   scenario_id text not null,
-  detected_node_id text not null,
+  -- Optional legacy planner anchor. Alert subjects are represented by
+  -- initial_alert_entities and do not imply confirmed attacker control.
+  detected_node_id text,
   status text not null default 'open'
     check (status in ('open', 'contained', 'closed')),
   phase text not null default 'assessing' check (phase in (
@@ -127,7 +129,8 @@ create table if not exists public.observations (
   workspace_id uuid not null,
   scenario_id text not null,
   incident_id uuid not null,
-  node_id text not null,
+  -- Optional legacy single-node index; entity_ids is the canonical subject set.
+  node_id text,
   observed_at timestamptz not null default now(),
   observation_type text not null,
   source text not null default 'unknown',
@@ -597,17 +600,19 @@ grant usage, select on all sequences in schema public to service_role;
 -- Post-containment triage companion tables. The unified containment planner
 -- owns incidents/observations/belief_snapshots above; these names are kept
 -- separate because triage has a different lifecycle and append-only audit.
--- Only redacted metadata, hashes, and unsigned evidence pointers belong here.
+-- Only redacted metadata, hashes, and signed/verifiable evidence pointers belong here.
 create table if not exists public.triage_cases (
   workspace_id uuid not null,
   id text not null,
   scenario_id text not null,
-  detected_node text not null,
   phase text not null check (phase in (
     'contained_pending_evidence', 'assessing', 'awaiting_approval',
     'executing', 'verifying', 'monitoring', 'resolved', 'escalated'
   )),
   initial_alert_entities jsonb not null default '[]'::jsonb,
+  candidate_entry_entities jsonb not null default '[]'::jsonb,
+  entity_control_beliefs jsonb not null default '{}'::jsonb,
+  incident_hypotheses jsonb not null default '[]'::jsonb,
   evidence_preserved boolean not null default false,
   containment_verified boolean not null default false,
   evidence_checkpoint_uri text,
@@ -617,13 +622,14 @@ create table if not exists public.triage_cases (
   graph_snapshot_at timestamptz not null,
   simulation_only boolean not null default true,
   expected_loss double precision check (expected_loss is null or expected_loss >= 0),
+  risk_loss_score double precision not null default 0 check (risk_loss_score >= 0),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   primary key (workspace_id, id),
   foreign key (workspace_id, scenario_id)
     references public.scenarios(workspace_id, id) on delete restrict,
-  foreign key (workspace_id, scenario_id, detected_node)
-    references public.assets(workspace_id, scenario_id, id) on delete restrict
+  check (jsonb_typeof(initial_alert_entities) = 'array'),
+  check (jsonb_typeof(candidate_entry_entities) = 'array')
 );
 
 create table if not exists public.triage_observations (
@@ -639,6 +645,13 @@ create table if not exists public.triage_observations (
   evidence_uri text not null,
   payload_sha256 text not null check (payload_sha256 ~ '^[0-9a-f]{64}$'),
   metadata jsonb not null default '{}'::jsonb,
+  correlation_id text,
+  polarity text not null default 'supporting' check (polarity in ('supporting', 'contradicting')),
+  quality double precision not null default 1 check (quality between 0 and 1),
+  behavioral boolean not null default true,
+  deterministic boolean not null default false,
+  explicit_clear boolean not null default false,
+  signature_verified boolean not null default false,
   created_at timestamptz not null default now(),
   primary key (workspace_id, incident_id, id),
   foreign key (workspace_id, incident_id)
@@ -668,8 +681,14 @@ create table if not exists public.triage_belief_snapshots (
   incident_id text not null,
   id text not null,
   phase text not null,
-  expected_loss double precision not null check (expected_loss >= 0),
-  node_compromise_probability jsonb not null,
+  expected_loss double precision check (expected_loss is null or expected_loss >= 0),
+  risk_loss_score double precision not null check (risk_loss_score >= 0),
+  calibration_status text not null check (
+    calibration_status in ('empirical', 'synthetic-calibrated', 'unvalidated')
+  ),
+  model_version text not null,
+  entity_control_beliefs jsonb not null,
+  incident_hypotheses jsonb not null default '[]'::jsonb,
   beliefs jsonb not null,
   created_at timestamptz not null default now(),
   primary key (workspace_id, incident_id, id),
@@ -685,8 +704,10 @@ create table if not exists public.triage_action_proposals (
   target text not null,
   explanation text not null,
   evidence_ids jsonb not null default '[]'::jsonb,
-  expected_risk_reduction double precision not null check (expected_risk_reduction >= 0),
-  expected_loss_after double precision not null check (expected_loss_after >= 0),
+  expected_risk_reduction double precision check (expected_risk_reduction is null or expected_risk_reduction >= 0),
+  expected_loss_after double precision check (expected_loss_after is null or expected_loss_after >= 0),
+  risk_reduction_score double precision not null check (risk_reduction_score >= 0),
+  risk_score_after double precision not null check (risk_score_after >= 0),
   information_gain double precision not null check (information_gain >= 0),
   operational_impact double precision not null check (operational_impact >= 0),
   affected_dependencies jsonb not null default '[]'::jsonb,
@@ -700,6 +721,16 @@ create table if not exists public.triage_action_proposals (
   idempotency_key text not null,
   status text not null check (status in ('proposed', 'approved', 'executed', 'verified', 'failed')),
   approved_by text,
+  supporting_evidence jsonb not null default '[]'::jsonb,
+  contradicting_evidence jsonb not null default '[]'::jsonb,
+  uncertainty_width double precision check (uncertainty_width is null or uncertainty_width between 0 and 1),
+  lower_control_bound double precision check (lower_control_bound is null or lower_control_bound between 0 and 1),
+  calibration_status text not null default 'unvalidated' check (
+    calibration_status in ('empirical', 'synthetic-calibrated', 'unvalidated')
+  ),
+  utility double precision not null default 0,
+  disruptive boolean not null default false,
+  approval_authenticated boolean not null default false,
   approved_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),

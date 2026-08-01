@@ -4,41 +4,41 @@ Cybersecurity Containment Graph is an incident-response decision-support system 
 
 > An alert appeared at one system, but the attacker may have entered earlier and moved elsewhere. Which directed connections or systems should we isolate to reduce expected compromise damage without causing unnecessary operational disruption?
 
-The project combines asset topology, importance scoring, probabilistic attacker behavior, Bayesian intrusion inference, and impact-aware containment planning in one Python codebase. The Streamlit dashboard makes the result inspectable; it does not automatically enforce a network change.
+The project combines asset topology, attack-target importance, evidence-driven control beliefs, probabilistic attacker behavior, and uncertainty-aware containment planning in one Python codebase. The Streamlit dashboard makes the result inspectable; it does not automatically enforce a network change.
 
 ## What the system does
 
-Given a directed infrastructure graph and an alert location, the system:
+Given a directed infrastructure graph and one or more initial alert subjects, the system:
 
-1. Scores the security importance of every asset.
-2. Separates an attacker's choice of an edge from the chance that traversal succeeds.
-3. Generates bounded histories in which the attacker may have entered before the detected node or moved after the alert was generated.
-4. Uses Bayes' rule to infer entry-point, current-location, and compromise probabilities.
-5. Simulates the partially informed attacker's response after proposed cuts.
-6. Evaluates combinations of node quarantines and directed edge cuts.
-7. Selects the lowest-loss plan within a declared finite action budget.
-8. Reports expected breach reduction, operational impact, containment coverage, and the exact scope of the optimization.
+1. Scores **attack importance**: how exposed or attractive each entity is to attack. Without independent calibration and a time horizon, this remains a score—not a probability.
+2. Keeps attack importance, current attacker-control belief, and business impact separate.
+3. Models people, accounts, credentials, tokens, sessions, devices, processes, workloads, packages, and resources as distinct entities.
+4. Fuses supporting and contradicting evidence using calibrated sensor likelihood ratios when available; otherwise it exposes only a labelled raw belief score.
+5. Propagates control through the attack graph with fixed-seed live-edge Monte Carlo while maintaining a separate operational-dependency graph for outage impact.
+6. Retains competing benign, session-hijack, credential-abuse, device, workload, and multi-foothold hypotheses without naming an attacker.
+7. Evaluates uncertainty-aware action bundles of at most three actions under an operational budget.
+8. Reports evidence for and against, probability range when justified, affected services, rollback, verification, and model/calibration version.
 
 ```text
-Asset topology + alert
+Typed entities + alert subjects + signed observations
           │
           ▼
- Importance and exploit-success model
+ Attack-importance score + separate business impact
           │
           ▼
- Bounded hidden intrusion histories
+ Direct evidence odds update
           │
           ▼
- Bayesian defender belief
+ Live-edge graph propagation
           │
           ▼
- Attacker softmax response to each candidate plan
+ Entity beliefs + competing hypotheses
           │
           ▼
- Breach loss + operational impact
+ Risk reduction − operational loss + information gain
           │
           ▼
- Bounded optimal containment plan
+ Scoped, reversible recommendation bundle
 ```
 
 ## Threat model
@@ -72,7 +72,7 @@ python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The dashboard starts with bundled incident datasets and can optionally read scenarios from one configured Supabase workspace. Every source feeds the same Bayesian inference and containment planner. Choose a dataset and alert location, then adjust:
+The dashboard starts with bundled incident datasets and can optionally read scenarios from one configured Supabase workspace in privileged server mode. Choose a dataset and alert subject, then adjust the legacy hidden-state planner controls:
 
 - attacker temperature `τ`;
 - entry lookback;
@@ -81,7 +81,9 @@ The dashboard starts with bundled incident datasets and can optionally read scen
 - operational-impact weight `λ`;
 - maximum containment operations.
 
-The dashboard colors nodes by inferred compromise probability, displays likely hidden histories, and marks selected quarantines and cuts. Switching datasets rebuilds the topology and posterior; planner control values remain in place, while an alert node that does not exist in the new graph resets to that dataset's default.
+The graph colors nodes by an explicitly labelled synthetic control-belief score, displays hidden-state rankings, and marks proposed quarantines and cuts. The triage tab shows entity-level belief ranges and hides probability fields whenever required calibration inputs are absent. Switching datasets rebuilds the topology and beliefs; an alert subject that does not exist in the new graph resets to that dataset's default.
+
+The equations, assumptions, calibration protocol, and distinction between principled components and competition heuristics are documented in [docs/methodology.md](docs/methodology.md).
 
 ## Included demonstration datasets
 
@@ -91,12 +93,13 @@ The dashboard colors nodes by inferred compromise probability, displays likely h
 | Cloud privilege escalation | Identity compromise | Contractor identity | Federation, privileged cloud roles, control-plane access, and audit-log defense |
 | Branch-office ransomware | Ransomware | Finance laptop | File-share encryption, ERP propagation, and immutable-backup protection |
 | Malicious open-source dependency | Software supply chain | Compromised package | Source, build, registry, production, database, and secret-vault exposure |
+| Identity session hijack | Identity abuse | Payroll browser session | Separates employee, account, token, session, device, process, workload, and resource attribution |
 
 These are synthetic scenarios for exercising the model, not calibrated breach forecasts. Their topology values, priors, and costs should be replaced with organization-specific evidence before operational use.
 
-## One probability model, three different quantities
+## Legacy hidden-state planner: three distinct quantities
 
-The code deliberately avoids calling every edge number “the probability.” For a directed edge `u → v`:
+This bounded scenario planner remains useful for game-theoretic comparison, but its bundled priors and likelihoods are synthetic model weights—not calibrated incident probabilities. The code deliberately avoids calling every edge number “the probability.” For a directed edge `u → v`:
 
 ### 1. Attacker choice probability
 
@@ -469,7 +472,7 @@ Ossprey/Overmind read-only feeds
 ```
 
 Supabase stores sanitized case data, hashes, decisions, model versions, and
-unsigned evidence references. Raw malware, secrets, complete logs, and forensic
+immutable evidence references. Raw malware, secrets, complete logs, and forensic
 originals belong in a separate immutable evidence store.
 
 | Mode | Components | External mutation |
@@ -483,9 +486,10 @@ originals belong in a separate immutable evidence store.
 
 1. Create a fresh Supabase project and review [supabase/schema.sql](supabase/schema.sql) before running it in the SQL editor. For a nonfresh project, write a versioned migration; `CREATE TABLE IF NOT EXISTS` cannot transform an older schema safely.
 2. Create a workspace and retain its UUID.
-3. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and set `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, and `SUPABASE_WORKSPACE_ID`, or set the same server environment variables.
+3. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and set `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, and `SUPABASE_WORKSPACE_ID`, or set the same server environment variables. Never expose these values to browser code.
 4. Install the optional client with `python -m pip install -e '.[supabase]'`. A normal `requirements.txt` installation already includes it.
-5. Start Streamlit and choose **Supabase** under **Topology source**. The dashboard lists and loads scenarios but does not write them.
+5. Set `CONTAINMENT_DASHBOARD_MODE=privileged` only on the trusted server process, then start Streamlit and choose **Supabase** under **Topology source**. The default public mode never loads the secret and offers bundled scenarios only.
+6. Keep response execution disabled. The privileged flag separates the process and unlocks simulation controls; it is not authentication or RBAC.
 
 Use the trusted CLI to synchronize scenario JSON:
 
@@ -501,19 +505,19 @@ Replacement is a single PostgreSQL RPC transaction. It validates duplicate keys 
 
 The schema stores security importance separately from node quarantine cost and stores conditional traversal success separately from model-produced attacker choice. Row-level security distinguishes viewer, analyst, and owner operations, and incident analysis records are append-only for normal authenticated clients.
 
-The current Streamlit app has no end-user login. Its optional backend secret stays on the server and bypasses row-level security, so remote access must be limited to the fixed configured workspace and a trusted deployment. Never place the secret in browser fields or commit `.streamlit/secrets.toml`. The dashboard is intentionally read-only; only the explicit administrative CLI invokes scenario replacement.
+The current Streamlit app has no end-user login. Public mode never reads a backend secret and hides approval/execution controls. In privileged mode, the optional backend secret stays on the server and bypasses row-level security, so access must be limited to the fixed configured workspace and a trusted deployment. Never place the secret in browser fields or commit `.streamlit/secrets.toml`. Only the explicit administrative CLI invokes scenario replacement.
 
 The database schema can hold incidents, beliefs, and plans, but this MVP does not yet save dashboard analyses. A later save workflow should create an incident explicitly and persist full-precision posterior states—not rounded display rows—only after analyst intent.
 
 ## Current limits
 
-- The sample priors, sensor likelihoods, costs, and success probabilities are demonstration estimates, not calibrated production values.
-- Hidden histories are bounded and represent a single traversal footprint; branching attacker control is future work.
-- The optimizer commits to a static action set for a finite horizon rather than solving every adaptive policy.
-- Previously compromised nodes are treated as persistent active footholds unless quarantined; credential revocation and loss of access are not yet modeled as separate actions.
-- The attack graph currently chooses one attack relationship for a repeated source/target pair.
-- Candidate counts are capped to keep dashboard interaction responsive.
-- Suggested actions must be reviewed by a human and translated into real controls through an authorized response process.
+- The bundled priors, sensor profiles, attack-importance values, costs, and edge probabilities are synthetic; none is an empirical production claim.
+- The fallback attack-importance calculation is a transparent ranking heuristic until a time horizon and independent attack-attempt labels are supplied.
+- Correlated observations are conservatively deduplicated, but the log-likelihood update does not yet fit a full joint dependence model.
+- The Wilson graph interval measures Monte Carlo error, not topology/model misspecification; production use needs parameter and snapshot uncertainty.
+- The optimizer chooses a static bundle of at most three actions rather than a complete sequential POMDP policy.
+- Human or threat-group attribution is out of scope. A controlled account/session/device never proves malicious intent by its owner.
+- Live action execution remains disabled until real analyst authentication, RBAC, policy enforcement, rollback, and independent verification are deployed.
 
 ## Roadmap
 

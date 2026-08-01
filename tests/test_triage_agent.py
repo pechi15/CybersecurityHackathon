@@ -7,6 +7,7 @@ import pytest
 
 from src import ContainmentGraph
 from src.integrity import IntegrityManifest, compare_manifests
+from src.compromise_inference import CalibrationStatus, SensorProfile
 from src.triage import (
     ActionResult,
     DataIntegrityFinding,
@@ -37,7 +38,11 @@ DIGEST_B = "b" * 64
 def graph() -> ContainmentGraph:
     return ContainmentGraph.from_dict(
         {
-            "scenario": {"id": "triage-test", "default_compromised": "workstation"},
+            "scenario": {
+                "id": "triage-test",
+                "default_compromised": "workstation",
+                "triage": {"prior_calibration_status": "synthetic-calibrated"},
+            },
             "nodes": [
                 {
                     "id": "workstation",
@@ -94,6 +99,7 @@ def graph() -> ContainmentGraph:
                     "attack_probability": 0.6,
                     "blockable": True,
                     "disruption_cost": 1,
+                    "calibration_status": "synthetic-calibrated",
                 },
                 {
                     "source": "api",
@@ -102,6 +108,7 @@ def graph() -> ContainmentGraph:
                     "attack_probability": 0.7,
                     "blockable": True,
                     "disruption_cost": 4,
+                    "calibration_status": "synthetic-calibrated",
                 },
                 {
                     "source": "api",
@@ -121,7 +128,6 @@ def incident(graph: ContainmentGraph) -> IncidentCase:
     return IncidentCase(
         id="inc-1",
         graph=graph,
-        compromised_node="workstation",
         knowledge_items=(
             KnowledgeItem(
                 "api-session",
@@ -138,6 +144,19 @@ def incident(graph: ContainmentGraph) -> IncidentCase:
                 ("api", "database"),
                 discoverability=0.8,
                 sensitivity=1.0,
+            ),
+        ),
+        initial_alert_entities=("workstation",),
+        candidate_entry_entities=("workstation",),
+        sensor_profiles=(
+            SensorProfile(
+                "replay",
+                "session_use",
+                90,
+                5,
+                95,
+                10,
+                CalibrationStatus.SYNTHETIC_CALIBRATED,
             ),
         ),
     )
@@ -178,13 +197,13 @@ def make_ready(agent: TriageAgent) -> None:
     agent.verify_containment("inc-1", verified=True)
 
 
-def test_triage_is_gated_by_evidence_and_containment(agent: TriageAgent) -> None:
+def test_assessment_precedes_containment_but_execution_requires_evidence(agent: TriageAgent) -> None:
+    assert agent.assess("inc-1").phase is IncidentPhase.ASSESSING
+    proposal = agent.propose("inc-1")[0]
+    agent.approve("inc-1", proposal.id, "demo-analyst")
     with pytest.raises(TriageSafetyError, match="preserved evidence"):
-        agent.assess("inc-1")
+        agent.execute("inc-1", proposal.id)
     agent.preserve_evidence("inc-1", "azure://evidence/inc-1", DIGEST_A)
-    with pytest.raises(TriageSafetyError, match="verified containment"):
-        agent.assess("inc-1")
-    agent.verify_containment("inc-1", verified=True)
     assert agent.assess("inc-1").phase is IncidentPhase.ASSESSING
 
 
@@ -196,7 +215,7 @@ def test_observations_are_deduplicated_sorted_and_raise_belief(agent: TriageAgen
     assessment = agent.assess("inc-1")
     assert [item.observation_id for item in assessment.timeline] == ["a-earlier", "b-later"]
     session = next(item for item in assessment.beliefs if item.item_id == "api-session")
-    assert session.learned_probability > 0.9
+    assert session.learned_probability > 0.8
     assert session.evidence_ids == ("a-earlier", "b-later")
 
 
@@ -206,8 +225,7 @@ def test_containment_escape_resets_gate(agent: TriageAgent) -> None:
     case = agent.store.get("inc-1")
     assert case.phase is IncidentPhase.CONTAINED_PENDING_EVIDENCE
     assert not case.containment_verified
-    with pytest.raises(TriageSafetyError):
-        agent.propose("inc-1")
+    assert agent.propose("inc-1")
 
 
 def test_stale_graph_snapshot_blocks_triage_until_refreshed(agent: TriageAgent) -> None:
@@ -227,7 +245,7 @@ def test_proposals_are_explainable_and_decoy_is_inert(agent: TriageAgent) -> Non
     proposals = agent.propose("inc-1", TriagePolicy(max_actions=20))
     assert proposals
     assert all(item.rollback and item.verification_query and item.preconditions for item in proposals)
-    assert all(item.required_approval == "analyst" for item in proposals)
+    assert all(item.required_approval == "authenticated_incident_responder" for item in proposals)
     decoy = next(item for item in proposals if item.action_type == "deploy_internal_canary")
     assert "no crown-jewel route" in decoy.preconditions
     assert "network_access=none" in decoy.dry_run_summary

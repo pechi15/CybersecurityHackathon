@@ -7,6 +7,15 @@
     "expected_min_paths": 2,
     "attack_theme": "software supply chain",
     "triage": {
+      "prior_calibration_status": "synthetic-calibrated",
+      "edge_calibration_status": "synthetic-calibrated",
+      "initial_alert_entities": ["oss-package"],
+      "candidate_entry_entities": ["oss-package", "ci-runner"],
+      "sensor_profiles": [
+        {"source":"ossprey","event_type":"package_execution","true_positives":98,"false_positives":2,"true_negatives":198,"false_negatives":2,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"},
+        {"source":"azure-defender","event_type":"source_access","true_positives":86,"false_positives":9,"true_negatives":191,"false_negatives":14,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"},
+        {"source":"azure-defender","event_type":"credential_access","true_positives":91,"false_positives":6,"true_negatives":194,"false_negatives":9,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"}
+      ],
       "knowledge_items": [
         {"id":"malicious-package-behavior","kind":"package","subject":"oss-package","exposed_by":["oss-package","developer","source-repo"],"discoverability":0.95,"sensitivity":0.8},
         {"id":"repository-source","kind":"source_code","subject":"source-repo","exposed_by":["developer","source-repo","ci-runner"],"discoverability":0.8,"sensitivity":0.85},

@@ -31,6 +31,7 @@ from src.supabase_store import (
 
 
 ROOT = Path(__file__).parent
+PRIVILEGED_MODE = os.environ.get("CONTAINMENT_DASHBOARD_MODE", "public").lower() == "privileged"
 KIND_COLORS = {
     "external": "#64748b",
     "device": "#38bdf8",
@@ -45,6 +46,15 @@ KIND_COLORS = {
     "storage": "#facc15",
     "security_control": "#14b8a6",
     "software_package": "#f472b6",
+    "person": "#94a3b8",
+    "account": "#c084fc",
+    "credential": "#d8b4fe",
+    "token": "#e879f9",
+    "session": "#f0abfc",
+    "process": "#2dd4bf",
+    "workload": "#34d399",
+    "resource": "#eab308",
+    "logging": "#14b8a6",
 }
 
 
@@ -84,6 +94,9 @@ def load_remote_graph(
 
 def server_configuration() -> dict[str, str]:
     """Combine server environment and Streamlit secrets without browser input."""
+    if not PRIVILEGED_MODE:
+        # The public Streamlit process must never load a service/secret key.
+        return {}
     names = ("SUPABASE_URL", "SUPABASE_SECRET_KEY", "SUPABASE_WORKSPACE_ID")
     values = {name: os.environ[name] for name in names if os.environ.get(name)}
     try:
@@ -123,12 +136,14 @@ def choose_dataset() -> DatasetContext:
         for name in ("SUPABASE_URL", "SUPABASE_SECRET_KEY", "SUPABASE_WORKSPACE_ID")
     )
     sources = ["Bundled datasets"]
-    if remote_configured:
+    if PRIVILEGED_MODE and remote_configured:
         sources.append("Supabase")
     source = st.sidebar.radio("Topology source", sources, key="topology_source")
 
     if source != "Supabase":
-        if not remote_configured:
+        if not PRIVILEGED_MODE:
+            st.sidebar.caption("Public mode: bundled scenarios only; no Supabase secret is loaded.")
+        elif not remote_configured:
             st.sidebar.caption(
                 "Optional Supabase source is disabled until server-side secrets are configured."
             )
@@ -195,7 +210,8 @@ def render_network(
     plan: ContainmentPlan,
     temperature: float,
 ) -> None:
-    importance = engine.importance_scores()
+    attack_importance = engine.attack_importance_scores()
+    business_impact = engine.business_impact_scores()
     risk = engine.risk_scores()
     network = Network(
         height="620px",
@@ -221,21 +237,27 @@ def render_network(
             color = "#a78bfa"
         if node.id == detected:
             color = "#ef4444"
+        attack_status = (
+            node.attack_likelihood_status
+            if node.attack_likelihood is not None
+            else str(node.metadata.get("attack_likelihood_status", "unvalidated"))
+        )
         title = (
             f"<b>{escape(node.name)}</b><br>Type: {escape(node.kind)}"
             f"<br>Function: {escape(node.business_function)}"
-            f"<br>Importance: {importance[node.id]:.1f}"
-            f"<br>Risk: {risk[node.id]:.1f}"
-            f"<br>P(entry): {entry:.1%}"
-            f"<br>P(current): {location:.1%}"
-            f"<br>P(compromised): {compromise:.1%}"
+            f"<br>Attack importance score: {attack_importance[node.id]:.1f} ({escape(attack_status)})"
+            f"<br>Business impact: {business_impact[node.id]:.1f}"
+            f"<br>Planning risk score: {risk[node.id]:.1f}"
+            f"<br>Raw entry belief: {entry:.1%}"
+            f"<br>Raw current-location belief: {location:.1%}"
+            f"<br>Raw control belief: {compromise:.1%}"
         )
         network.add_node(
             node.id,
             label=node.name,
             title=title,
             color=color,
-            size=16 + importance[node.id] / 6,
+            size=16 + attack_importance[node.id] / 6,
             borderWidth=5 if node.id == detected else 4 if node.crown_jewel else 1,
             shape="box" if node.id in plan.quarantined_nodes else "dot",
         )
@@ -275,13 +297,16 @@ def render_network(
 
 
 def triage_runtime(engine: ContainmentGraph, selected: str) -> tuple[TriageAgent, str]:
-    """Return one isolated simulation runtime per scenario and selected origin."""
+    """Return one isolated simulation runtime per scenario and initial alert subject."""
     scenario_id = str(engine.metadata.get("id", "scenario"))
     key = f"triage-runtime:{scenario_id}:{selected}"
     if key not in st.session_state:
         incident_id = f"incident-{scenario_id}-{selected}"
         incident = incident_from_graph(engine, incident_id=incident_id)
-        incident.compromised_node = selected
+        incident.initial_alert_entities = (selected,)
+        incident.candidate_entry_entities = tuple(
+            dict.fromkeys((selected, *incident.candidate_entry_entities))
+        )
         store = InMemoryCaseStore()
         store.add(incident)
         st.session_state[key] = TriageAgent(
@@ -377,7 +402,13 @@ with st.spinner("Inferring intrusion histories and evaluating containment plans�
         max_actions=max_actions,
     )
 
-importance = engine.importance_scores()
+attack_importance = engine.attack_importance_scores()
+detected_asset = engine.assets[detected]
+attack_importance_status = (
+    detected_asset.attack_likelihood_status
+    if detected_asset.attack_likelihood is not None
+    else str(detected_asset.metadata.get("attack_likelihood_status", "unvalidated"))
+)
 likely_entry, likely_entry_probability = max(
     belief.entry_probability.items(),
     key=lambda item: item[1],
@@ -385,14 +416,19 @@ likely_entry, likely_entry_probability = max(
 likely_entry_name = engine.assets[likely_entry].name
 
 metric_columns = st.columns(4)
-metric_columns[0].metric("Alert-node importance", f"{importance[detected]:.1f}/100")
+metric_columns[0].metric(
+    "Attack importance score",
+    f"{attack_importance[detected]:.1f}/100",
+    attack_importance_status,
+    delta_color="off",
+)
 metric_columns[1].metric(
-    "Most likely entry",
+    "Highest entry belief",
     likely_entry_name,
-    f"{likely_entry_probability:.1%} posterior",
+    f"{likely_entry_probability:.1%} synthetic model weight",
 )
 metric_columns[2].metric(
-    "Expected loss reduction",
+    "Modeled loss reduction",
     f"{plan.risk_reduction_percent:.1f}%",
     f"{plan.risk_reduction:.1f} value units",
 )
@@ -427,7 +463,7 @@ metric_columns[3].metric(
 
 with graph_tab:
     st.caption(
-        "Node color reflects inferred compromise probability. Purple boxes are quarantined; "
+        "Node color reflects an unvalidated synthetic control-belief score, not a calibrated probability. Purple boxes are quarantined; "
         "red dashed edges are proposed cuts."
     )
     render_network(engine, planner, detected, belief, plan, temperature)
@@ -439,12 +475,12 @@ with plan_tab:
     else:
         st.info("The balanced objective selected monitoring with no immediate network cut.")
     plan_metrics = st.columns(4)
-    plan_metrics[0].metric("Expected loss before", f"{plan.expected_loss_before:.1f}")
-    plan_metrics[1].metric("Expected loss after", f"{plan.expected_loss_after:.1f}")
+    plan_metrics[0].metric("Modeled loss before", f"{plan.expected_loss_before:.1f}")
+    plan_metrics[1].metric("Modeled loss after", f"{plan.expected_loss_after:.1f}")
     plan_metrics[2].metric("Containment coverage", f"{plan.containment_coverage:.1%}")
     plan_metrics[3].metric("Combined objective", f"{plan.objective:.4f}")
     if plan.strict_containment:
-        st.success("Strict containment holds across the enumerated posterior scenarios.")
+        st.success("Strict containment holds across the enumerated synthetic hypotheses.")
     else:
         st.warning(
             "This is a risk-balanced plan, not strict containment across every scenario. "
@@ -458,9 +494,9 @@ with uncertainty_tab:
     probability_rows = [
         {
             "asset": engine.assets[node_id].name,
-            "P(entry)": round(belief.entry_probability[node_id], 4),
-            "P(current)": round(belief.location_probability[node_id], 4),
-            "P(compromised)": round(belief.compromise_probability[node_id], 4),
+            "entry belief": round(belief.entry_probability[node_id], 4),
+            "current-location belief": round(belief.location_probability[node_id], 4),
+            "control belief": round(belief.compromise_probability[node_id], 4),
         }
         for node_id in engine.assets
         if max(
@@ -470,7 +506,8 @@ with uncertainty_tab:
         )
         >= 0.001
     ]
-    st.markdown("#### Posterior node probabilities")
+    st.markdown("#### Synthetic hidden-state beliefs")
+    st.caption("These normalized model weights are useful for scenario ranking but are not calibrated incident probabilities.")
     st.dataframe(probability_rows, use_container_width=True, hide_index=True)
     st.markdown("#### Most likely hidden histories")
     st.dataframe(belief.scenario_rows(), use_container_width=True, hide_index=True)
@@ -478,8 +515,8 @@ with uncertainty_tab:
 with paths_tab:
     paths = engine.incident_paths(detected, max_paths=30)
     st.caption(
-        "These are bounded deterministic paths from the alert node. The planner itself uses "
-        "the posterior scenarios shown above rather than assuming the alert node was the entry."
+        "These are bounded deterministic paths from the alert subject. The legacy planner uses "
+        "synthetic hidden-state weights rather than assuming that subject was the entry point."
     )
     if not paths:
         st.success("No modeled path reaches a crown jewel from the alert node.")
@@ -521,16 +558,26 @@ with dataset_tab:
         mime="application/json",
     )
     st.caption(
-        "Changing the dataset rebuilds the topology and Bayesian belief. Planner control "
-        "values are retained; an invalid alert node resets to the dataset default."
+        "Changing the dataset rebuilds the topology and incident beliefs. Legacy planner "
+        "weights are retained for scenario comparison; an invalid alert subject resets to the default."
     )
 
 with triage_tab:
     st.markdown("#### Deny · deceive · devalue · recover")
     st.caption(
-        "Deterministic simulation only. Evidence and containment gates apply before assessment; "
-        "every response requires analyst approval and no external system is changed."
+        "Assessment may precede containment. Evidence preservation, authenticated approval, "
+        "dry run, rollback, and verification remain execution gates; no external system is changed."
     )
+    if PRIVILEGED_MODE:
+        st.warning(
+            "Privileged demonstration mode is simulation-only. The environment flag is not analyst "
+            "authentication and never enables a live response connector."
+        )
+    else:
+        st.info(
+            "Public read-only mode: inspect beliefs, hypotheses, recommendations, and dry runs. "
+            "Approval and execution controls are available only in the separate privileged process."
+        )
     triage_agent, triage_incident_id = triage_runtime(engine, detected)
     triage_incident = triage_agent.store.get(triage_incident_id)
     status_columns = st.columns(4)
@@ -539,7 +586,7 @@ with triage_tab:
     status_columns[2].metric("Containment verified", "Yes" if triage_incident.containment_verified else "No")
     status_columns[3].metric("Observations", len(triage_incident.observations))
 
-    workflow_columns = st.columns(4)
+    workflow_columns = st.columns(3)
     if workflow_columns[0].button(
         "1. Preserve evidence",
         disabled=triage_incident.evidence_preserved,
@@ -552,27 +599,17 @@ with triage_tab:
             hashlib.sha256(snapshot).hexdigest(),
         )
         st.rerun()
-    if workflow_columns[1].button(
-        "2. Verify containment",
-        disabled=not triage_incident.evidence_preserved or triage_incident.containment_verified,
-        key=f"containment:{triage_incident_id}",
-    ):
-        triage_agent.verify_containment(triage_incident_id, verified=True)
-        st.rerun()
     replay_events = list((engine.metadata.get("triage") or {}).get("observations", ()))
-    if workflow_columns[2].button(
-        "3. Ingest replay signals",
+    if workflow_columns[1].button(
+        "2. Ingest replay signals",
         disabled=not replay_events,
         key=f"signals:{triage_incident_id}",
     ):
         source = FixtureSignalSource(triage_incident_id, replay_events)
         accepted = triage_agent.ingest(triage_incident_id, source.fetch())
         st.success(f"Accepted {accepted} new redacted observation(s).")
-    if workflow_columns[3].button(
-        "4. Assess and propose",
-        disabled=not (
-            triage_incident.evidence_preserved and triage_incident.containment_verified
-        ),
+    if workflow_columns[2].button(
+        "3. Assess and propose",
         key=f"assess:{triage_incident_id}",
     ):
         try:
@@ -584,10 +621,77 @@ with triage_tab:
 
     assessment = triage_incident.latest_assessment
     if assessment:
+        st.markdown("##### Entity control beliefs")
+        loss_label = (
+            f"Expected asset loss: {assessment.expected_loss:.2f}"
+            if assessment.expected_loss is not None
+            else f"Uncalibrated risk-loss score: {assessment.risk_loss_score:.2f}"
+        )
+        st.caption(
+            f"{loss_label} · calibration: {assessment.calibration_status.value}. "
+            "Attack importance, business impact, and current control belief are separate quantities."
+        )
+        st.dataframe(
+            [
+                {
+                    "entity": engine.assets[entity_id].name,
+                    "type": engine.assets[entity_id].resolved_entity_type,
+                    "raw belief score": round(item.raw_belief_score, 2),
+                    "posterior mean": (
+                        round(item.posterior_mean, 4)
+                        if item.posterior_mean is not None
+                        else "hidden"
+                    ),
+                    "90% range": (
+                        f"{item.lower_90:.3f}–{item.upper_90:.3f}"
+                        if item.lower_90 is not None and item.upper_90 is not None
+                        else "not available"
+                    ),
+                    "state": item.control_state.value,
+                    "calibration": item.calibration_status.value,
+                    "evidence for": ", ".join(item.supporting_evidence) or "none",
+                    "evidence against": ", ".join(item.contradicting_evidence) or "none",
+                }
+                for entity_id, item in sorted(
+                    assessment.entity_control_beliefs.items(),
+                    key=lambda value: value[1].raw_belief_score,
+                    reverse=True,
+                )
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.markdown("##### Competing incident hypotheses")
+        st.caption(
+            "Control of a person-owned account, token, or session does not attribute intent to the owner."
+        )
+        st.dataframe(
+            [
+                {
+                    "hypothesis": item.label,
+                    "entities": ", ".join(item.target_entities),
+                    "raw belief score": round(item.raw_belief_score, 2),
+                    "posterior mean": (
+                        round(item.posterior_mean, 4)
+                        if item.posterior_mean is not None
+                        else "hidden"
+                    ),
+                    "calibration": item.calibration_status.value,
+                    "attribution": item.attribution,
+                    "evidence for": ", ".join(item.supporting_evidence) or "none",
+                    "evidence against": ", ".join(item.contradicting_evidence) or "none",
+                }
+                for item in assessment.incident_hypotheses
+            ],
+            width="stretch",
+            hide_index=True,
+        )
+
         st.markdown("##### Attacker-knowledge belief")
         st.caption(
-            f"Posterior expected loss: {assessment.expected_loss:.2f}. Probabilities combine "
-            "reachable attack paths and sensor evidence with a noisy-OR model."
+            "Knowledge exposure is tracked separately from entity control to avoid counting the "
+            "same asset loss and overlapping knowledge items as one probability."
         )
         st.dataframe(
             [
@@ -649,15 +753,29 @@ with triage_tab:
 
     if triage_incident.proposals:
         st.markdown("##### Ranked response proposals")
+        if triage_incident.recommended_bundle:
+            st.success(
+                "Recommended bundle (maximum three, within operational budget): "
+                + ", ".join(
+                    triage_incident.proposals[item].action_type
+                    for item in triage_incident.recommended_bundle
+                    if item in triage_incident.proposals
+                )
+            )
         st.dataframe(
             [
                 {
                     "action": item.action_type,
                     "target": item.target,
-                    "risk reduction": item.expected_risk_reduction,
-                    "loss after": item.expected_loss_after,
+                    "expected risk reduction": item.expected_risk_reduction,
+                    "risk reduction score": item.risk_reduction_score,
+                    "expected loss after": item.expected_loss_after,
+                    "risk score after": item.risk_score_after,
                     "information gain": item.information_gain,
                     "operational impact": item.operational_impact,
+                    "lower control bound": item.lower_control_bound,
+                    "uncertainty width": item.uncertainty_width,
+                    "calibration": item.calibration_status.value,
                     "reversible": item.reversible,
                     "status": item.status.value,
                 }
@@ -670,45 +788,67 @@ with triage_tab:
             with st.expander(f"{proposal.action_type} · {proposal.target} · {proposal.status.value}"):
                 st.write(proposal.explanation)
                 st.caption(f"Dry run: {proposal.dry_run_summary}")
-                st.caption(
-                    "Affected graph: "
+                st.write(
+                    "**Evidence for:** "
+                    + (", ".join(proposal.supporting_evidence) or "none")
+                )
+                st.write(
+                    "**Evidence against:** "
+                    + (", ".join(proposal.contradicting_evidence) or "none")
+                )
+                interval = (
+                    f"lower bound {proposal.lower_control_bound:.3f}; width {proposal.uncertainty_width:.3f}"
+                    if proposal.lower_control_bound is not None
+                    and proposal.uncertainty_width is not None
+                    else "uncalibrated; probability interval hidden"
+                )
+                st.write(f"**Uncertainty:** {interval}")
+                st.write(
+                    "**Affected services:** "
                     + (", ".join(proposal.affected_dependencies) or "target only")
                 )
                 st.code("\n".join(f"✓ {item}" for item in proposal.preconditions), language=None)
                 st.write(f"**Rollback:** {proposal.rollback}")
                 st.write(f"**Verification:** {proposal.verification_query}")
-                action_columns = st.columns(4)
-                if action_columns[0].button("Dry run", key=f"dry:{proposal.id}"):
+                if st.button("Dry run", key=f"dry:{proposal.id}"):
                     preview = triage_agent.dry_run(triage_incident_id, proposal.id)
                     (st.success if preview.allowed else st.warning)(preview.summary)
-                if action_columns[1].button(
-                    "Approve",
-                    disabled=(
-                        proposal.status is not ProposalStatus.PROPOSED
-                        or triage_incident.phase.value != "awaiting_approval"
-                    ),
-                    key=f"approve:{proposal.id}",
-                ):
-                    triage_agent.approve(triage_incident_id, proposal.id, "demo-analyst")
-                    st.rerun()
-                if action_columns[2].button(
-                    "Execute simulation",
-                    disabled=proposal.status is not ProposalStatus.APPROVED or not proposal.reversible,
-                    key=f"execute:{proposal.id}",
-                ):
-                    triage_agent.execute(triage_incident_id, proposal.id)
-                    st.rerun()
-                if action_columns[3].button(
-                    "Verify",
-                    disabled=proposal.status is not ProposalStatus.EXECUTED,
-                    key=f"verify:{proposal.id}",
-                ):
-                    triage_agent.verify(triage_incident_id, proposal.id)
-                    st.rerun()
+                if PRIVILEGED_MODE:
+                    action_columns = st.columns(3)
+                    if action_columns[0].button(
+                        "Approve simulation",
+                        disabled=(
+                            proposal.status is not ProposalStatus.PROPOSED
+                            or triage_incident.phase.value != "awaiting_approval"
+                        ),
+                        key=f"approve:{proposal.id}",
+                    ):
+                        triage_agent.approve(triage_incident_id, proposal.id, "demo-analyst")
+                        st.rerun()
+                    if action_columns[1].button(
+                        "Execute simulation",
+                        disabled=(
+                            proposal.status is not ProposalStatus.APPROVED
+                            or not proposal.reversible
+                            or not triage_incident.evidence_preserved
+                        ),
+                        key=f"execute:{proposal.id}",
+                    ):
+                        triage_agent.execute(triage_incident_id, proposal.id)
+                        st.rerun()
+                    if action_columns[2].button(
+                        "Verify simulated action",
+                        disabled=proposal.status is not ProposalStatus.EXECUTED,
+                        key=f"verify:{proposal.id}",
+                    ):
+                        triage_agent.verify(triage_incident_id, proposal.id)
+                        st.rerun()
 
     if triage_incident.phase.value == "monitoring":
         st.info("The verified action is in monitoring. Only an analyst can close the incident.")
-        if st.button("Resolve as demo analyst", key=f"resolve:{triage_incident_id}"):
+        if PRIVILEGED_MODE and st.button(
+            "Resolve simulated incident", key=f"resolve:{triage_incident_id}"
+        ):
             triage_agent.resolve(triage_incident_id, "demo-analyst")
             st.rerun()
 
@@ -719,7 +859,34 @@ with triage_tab:
 with model_tab:
     st.markdown(
         r"""
-### One integrated model
+### Hybrid evidence and decision model
+
+Attack importance means how likely or attractive an area is to be attacked. The fallback is a transparent **score**, not a probability:
+
+$$
+S_e=.35\,CVSS_e/10+.35\,Exposure_e/5+.20\,Attractiveness_e/5
+ +.10\,\mathbf{1}(e\text{ externally reachable}).
+$$
+
+It excludes business impact and live evidence. A true attack probability requires a declared time horizon and independent calibration.
+
+Current attacker control is inferred separately. Labelled sensor profiles provide positive or negative likelihood ratios, and evidence updates entity log odds:
+
+$$
+\operatorname{logit}P(C_e\mid E)=\operatorname{logit}P(C_e)+\sum_i w_i\log LR_i.
+$$
+
+Correlated observations are deduplicated; behavioural evidence has a six-hour half-life. Fixed-seed live-edge Monte Carlo then propagates control without independently counting overlapping paths. If a prior, sensor, or attack edge is unvalidated, the dashboard hides probability and reports only a raw belief/risk score.
+
+Action bundles of at most three optimize:
+
+$$
+U(A)=E[\Delta Risk(A)]-\lambda\,OperationalLoss(A)+\mu\,InformationGain(A).
+$$
+
+Disruptive gates use the lower 90% bound, and wide intervals favor authentication challenges, telemetry, or canaries.
+
+### Legacy hidden-state game model
 
 For each available outgoing edge, the attacker chooses using an entropy-regularized softmax over values visible from its history:
 
@@ -734,13 +901,13 @@ $$
 P(u\rightarrow v)=P(\text{choose }u\rightarrow v)\,P(\text{success}\mid\text{attempt}).
 $$
 
-The defender maintains a Bayesian belief over hidden entry node, entry time, current location, and compromised footprint. It evaluates bounded containment actions with:
+The legacy planner maintains synthetic weights over hidden entry node, entry time, current location, and compromised footprint. It evaluates bounded containment actions with:
 
 $$
 J_D(d)=\frac{E[\text{compromise loss}\mid d]}{\sum_v I_v}
 +\lambda\frac{C_{sys}(d)}{C_{sys}^{max}}.
 $$
 
-The selected plan is the exact minimum within the displayed finite candidate/action limits. It is a quantal-response Stackelberg approximation—not an automatic enforcement system or proof of empirical risk.
+The selected plan is the exact minimum within the displayed finite candidate/action limits. It is a quantal-response Stackelberg approximation—not an automatic enforcement system or proof of empirical risk. Full assumptions and references are in `docs/methodology.md`.
         """
     )

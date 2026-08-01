@@ -32,8 +32,15 @@ class SupabaseTriageStore:
                 "id": incident.id,
                 "scenario_id": scenario_id,
                 "phase": incident.phase.value,
-                "detected_node": incident.compromised_node,
-                "initial_alert_entities": [incident.compromised_node],
+                "initial_alert_entities": list(incident.initial_alert_entities),
+                "candidate_entry_entities": list(incident.candidate_entry_entities),
+                "entity_control_beliefs": {
+                    entity_id: belief.to_dict()
+                    for entity_id, belief in incident.entity_control_beliefs.items()
+                },
+                "incident_hypotheses": [
+                    self._hypothesis_row(item) for item in incident.incident_hypotheses
+                ],
                 "evidence_preserved": incident.evidence_preserved,
                 "containment_verified": incident.containment_verified,
                 "evidence_checkpoint_uri": incident.evidence_checkpoint_uri,
@@ -44,6 +51,11 @@ class SupabaseTriageStore:
                     incident.latest_assessment.expected_loss
                     if incident.latest_assessment is not None
                     else None
+                ),
+                "risk_loss_score": (
+                    incident.latest_assessment.risk_loss_score
+                    if incident.latest_assessment is not None
+                    else 0
                 ),
             },
             on_conflict="workspace_id,id",
@@ -113,6 +125,13 @@ class SupabaseTriageStore:
             "evidence_uri": observation.evidence_uri,
             "payload_sha256": observation.payload_sha256,
             "metadata": observation.metadata,
+            "correlation_id": observation.correlation_id,
+            "polarity": observation.polarity.value,
+            "quality": observation.quality,
+            "behavioral": observation.behavioral,
+            "deterministic": observation.deterministic,
+            "explicit_clear": observation.explicit_clear,
+            "signature_verified": observation.signature_verified,
         }
 
     def _knowledge_rows(self, incident: IncidentCase) -> list[dict[str, Any]]:
@@ -150,6 +169,8 @@ class SupabaseTriageStore:
             "evidence_ids": list(proposal.evidence_ids),
             "expected_risk_reduction": proposal.expected_risk_reduction,
             "expected_loss_after": proposal.expected_loss_after,
+            "risk_reduction_score": proposal.risk_reduction_score,
+            "risk_score_after": proposal.risk_score_after,
             "information_gain": proposal.information_gain,
             "operational_impact": proposal.operational_impact,
             "affected_dependencies": list(proposal.affected_dependencies),
@@ -163,6 +184,14 @@ class SupabaseTriageStore:
             "idempotency_key": proposal.idempotency_key,
             "status": proposal.status.value,
             "approved_by": proposal.approved_by,
+            "supporting_evidence": list(proposal.supporting_evidence),
+            "contradicting_evidence": list(proposal.contradicting_evidence),
+            "uncertainty_width": proposal.uncertainty_width,
+            "lower_control_bound": proposal.lower_control_bound,
+            "calibration_status": proposal.calibration_status.value,
+            "utility": proposal.utility,
+            "disruptive": proposal.disruptive,
+            "approval_authenticated": proposal.approval_authenticated,
         }
 
     def _belief_snapshot_row(self, incident: IncidentCase) -> dict[str, Any]:
@@ -176,7 +205,17 @@ class SupabaseTriageStore:
             }
             for item in assessment.beliefs
         ]
-        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        encoded = json.dumps(
+            {
+                "knowledge": payload,
+                "entities": {
+                    entity_id: belief.to_dict()
+                    for entity_id, belief in assessment.entity_control_beliefs.items()
+                },
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
         snapshot_id = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
         return {
             "workspace_id": self.workspace_id,
@@ -184,8 +223,31 @@ class SupabaseTriageStore:
             "id": snapshot_id,
             "phase": incident.phase.value,
             "expected_loss": assessment.expected_loss,
-            "node_compromise_probability": assessment.node_compromise_probability,
+            "risk_loss_score": assessment.risk_loss_score,
+            "calibration_status": assessment.calibration_status.value,
+            "model_version": assessment.model_version,
+            "entity_control_beliefs": {
+                entity_id: belief.to_dict()
+                for entity_id, belief in assessment.entity_control_beliefs.items()
+            },
+            "incident_hypotheses": [
+                self._hypothesis_row(item) for item in assessment.incident_hypotheses
+            ],
             "beliefs": payload,
+        }
+
+    @staticmethod
+    def _hypothesis_row(item: Any) -> dict[str, Any]:
+        return {
+            "id": item.id,
+            "label": item.label,
+            "target_entities": list(item.target_entities),
+            "raw_belief_score": item.raw_belief_score,
+            "posterior_mean": item.posterior_mean,
+            "calibration_status": item.calibration_status.value,
+            "supporting_evidence": list(item.supporting_evidence),
+            "contradicting_evidence": list(item.contradicting_evidence),
+            "attribution": item.attribution,
         }
 
     @staticmethod

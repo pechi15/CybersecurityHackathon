@@ -60,7 +60,7 @@ def ready_replay(path: Path):
     return graph, incident, agent
 
 
-def test_all_enriched_scenarios_surface_ground_truth_knowledge() -> None:
+def test_all_enriched_scenarios_surface_ground_truth_without_forced_certainty() -> None:
     for path in sorted((ROOT / "data" / "scenarios").glob("*.json")):
         graph = ContainmentGraph.from_json(path)
         if "triage" not in graph.metadata:
@@ -71,8 +71,12 @@ def test_all_enriched_scenarios_surface_ground_truth_knowledge() -> None:
             for item in incident.latest_assessment.beliefs
         }
         ground_truth = graph.metadata["triage"]["ground_truth"]["learned_items"]
-        assert all(beliefs[item_id] >= 0.8 for item_id in ground_truth), path.name
-        assert incident.integrity_findings
+        # Ground-truth fixtures should remain prominent, but the old 0.8 rule
+        # depended on forcing the selected alert node to at least 95% control.
+        # Evidence now earns the score; no hidden-ground-truth floor is applied.
+        assert all(beliefs[item_id] >= 0.7 for item_id in ground_truth), path.name
+        if graph.metadata["triage"].get("integrity_findings"):
+            assert incident.integrity_findings
         assert incident.proposals
 
 

@@ -7,6 +7,15 @@
     "expected_min_paths": 2,
     "attack_theme": "identity compromise",
     "triage": {
+      "prior_calibration_status": "synthetic-calibrated",
+      "edge_calibration_status": "synthetic-calibrated",
+      "initial_alert_entities": ["contractor-account"],
+      "candidate_entry_entities": ["contractor-account", "platform-role"],
+      "sensor_profiles": [
+        {"source":"azure-defender","event_type":"session_use","true_positives":92,"false_positives":6,"true_negatives":194,"false_negatives":8,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"},
+        {"source":"azure-sentinel","event_type":"privilege_use","true_positives":88,"false_positives":7,"true_negatives":193,"false_negatives":12,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"},
+        {"source":"azure-sentinel","event_type":"data_access","true_positives":82,"false_positives":12,"true_negatives":188,"false_negatives":18,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"}
+      ],
       "knowledge_items": [
         {"id":"contractor-session","kind":"session","subject":"contractor-account","exposed_by":["contractor-account","identity-provider"],"discoverability":0.95,"sensitivity":0.85},
         {"id":"platform-privilege","kind":"privilege","subject":"platform-role","exposed_by":["identity-provider","platform-role","cloud-control"],"discoverability":0.85,"sensitivity":1.0},

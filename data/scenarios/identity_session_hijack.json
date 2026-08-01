@@ -1,0 +1,58 @@
+{
+  "scenario": {
+    "id": "identity_session_hijack",
+    "name": "Hijacked payroll session",
+    "description": "An attribution-safe identity graph separates an employee from their account, token, session, device, process, workload, and payroll resources.",
+    "default_detected": "payroll-session",
+    "default_compromised": "payroll-session",
+    "expected_min_paths": 2,
+    "attack_theme": "stolen session",
+    "triage": {
+      "prior_calibration_status": "synthetic-calibrated",
+      "edge_calibration_status": "synthetic-calibrated",
+      "initial_alert_entities": ["payroll-session"],
+      "candidate_entry_entities": ["payroll-session", "browser-process"],
+      "sensor_profiles": [
+        {"source":"identity-provider","event_type":"session_use","true_positives":980,"false_positives":2,"true_negatives":4998,"false_negatives":20,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"},
+        {"source":"edr","event_type":"process_execution","true_positives":91,"false_positives":7,"true_negatives":193,"false_negatives":9,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"},
+        {"source":"device-trust","event_type":"trusted_device_verified","true_positives":85,"false_positives":8,"true_negatives":192,"false_negatives":15,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"}
+      ],
+      "knowledge_items": [
+        {"id":"payroll-session-knowledge","kind":"session","subject":"payroll-session","exposed_by":["payroll-session"],"discoverability":1.0,"sensitivity":0.9},
+        {"id":"payroll-data-knowledge","kind":"data_object","subject":"payroll-db","exposed_by":["payroll-api","payroll-db"],"discoverability":0.75,"sensitivity":1.0}
+      ],
+      "observations": [
+        {"id":"sid-001","observed_at":"2026-08-01T12:00:00Z","source":"identity-provider","event_type":"session_use","entity_ids":["payroll-session"],"correlation_id":"login-77","confidence":0.96,"quality":0.95,"severity":5,"evidence_uri":"fixture://identity/sid-001"},
+        {"id":"sid-002","observed_at":"2026-08-01T12:02:00Z","source":"edr","event_type":"process_execution","entity_ids":["browser-process"],"correlation_id":"login-77","confidence":0.91,"quality":0.9,"severity":4,"evidence_uri":"fixture://edr/sid-002"},
+        {"id":"sid-003","observed_at":"2026-08-01T12:03:00Z","source":"device-trust","event_type":"trusted_device_verified","entity_ids":["payroll-account"],"correlation_id":"login-77","polarity":"contradicting","confidence":0.85,"quality":0.9,"severity":1,"evidence_uri":"fixture://device/sid-003"}
+      ],
+      "ground_truth": {"default_compromised":"payroll-session","learned_items":["payroll-session-knowledge"]}
+    }
+  },
+  "nodes": [
+    {"id":"employee-alex","name":"Alex (Account Owner)","kind":"person","entity_type":"person","business_function":"Payroll operations","business_criticality":1,"data_sensitivity":1,"availability_requirement":1,"irreplaceability":1,"privilege_level":0,"vulnerability_score":0,"exposure":0,"attack_likelihood":0.02,"attack_likelihood_status":"synthetic-calibrated","provider":"organization"},
+    {"id":"payroll-account","name":"Alex Payroll Account","kind":"account","entity_type":"account","business_function":"Payroll access","business_criticality":3,"data_sensitivity":3,"availability_requirement":2,"irreplaceability":1,"privilege_level":3,"vulnerability_score":4.0,"exposure":4,"attack_likelihood":0.62,"attack_likelihood_status":"synthetic-calibrated","provider":"Supabase Auth"},
+    {"id":"payroll-token","name":"Payroll Refresh Token","kind":"token","entity_type":"token","business_function":"Authentication","business_criticality":2,"data_sensitivity":4,"availability_requirement":1,"irreplaceability":1,"privilege_level":3,"vulnerability_score":0,"exposure":3,"attack_likelihood":0.72,"attack_likelihood_status":"synthetic-calibrated","provider":"Supabase Auth"},
+    {"id":"payroll-session","name":"Payroll Browser Session","kind":"session","entity_type":"session","business_function":"Payroll access","business_criticality":2,"data_sensitivity":3,"availability_requirement":1,"irreplaceability":1,"privilege_level":3,"vulnerability_score":0,"exposure":4,"attack_likelihood":0.78,"attack_likelihood_status":"synthetic-calibrated","status":"suspected","provider":"browser"},
+    {"id":"finance-device","name":"Finance Workstation","kind":"device","entity_type":"device","business_function":"Payroll operations","business_criticality":3,"data_sensitivity":3,"availability_requirement":3,"irreplaceability":2,"privilege_level":2,"vulnerability_score":6.4,"exposure":3,"attack_likelihood":0.58,"attack_likelihood_status":"synthetic-calibrated","provider":"on-prem"},
+    {"id":"browser-process","name":"Browser Process","kind":"process","entity_type":"process","business_function":"Payroll access","business_criticality":1,"data_sensitivity":2,"availability_requirement":1,"irreplaceability":1,"privilege_level":2,"vulnerability_score":5.2,"exposure":2,"attack_likelihood":0.55,"attack_likelihood_status":"synthetic-calibrated","provider":"on-prem"},
+    {"id":"payroll-api","name":"Payroll API","kind":"workload","entity_type":"workload","business_function":"Payroll processing","business_criticality":5,"data_sensitivity":4,"availability_requirement":5,"irreplaceability":3,"privilege_level":3,"vulnerability_score":4.7,"exposure":3,"attack_likelihood":0.49,"attack_likelihood_status":"synthetic-calibrated","provider":"Modal"},
+    {"id":"payroll-db","name":"Payroll Database","kind":"resource","entity_type":"resource","business_function":"Payroll records","business_criticality":5,"data_sensitivity":5,"availability_requirement":5,"irreplaceability":5,"privilege_level":4,"vulnerability_score":2.8,"exposure":1,"attack_likelihood":0.35,"attack_likelihood_status":"synthetic-calibrated","crown_jewel":true,"provider":"Supabase"},
+    {"id":"identity-service","name":"Shared Identity Service","kind":"identity_service","entity_type":"resource","business_function":"Authentication","business_criticality":5,"data_sensitivity":4,"availability_requirement":5,"irreplaceability":5,"privilege_level":5,"vulnerability_score":2.0,"exposure":4,"attack_likelihood":0.52,"attack_likelihood_status":"synthetic-calibrated","metadata":{"shared_critical_service":true},"provider":"Supabase Auth"},
+    {"id":"security-logging","name":"Security Logging","kind":"logging","entity_type":"resource","business_function":"Incident response","business_criticality":5,"data_sensitivity":3,"availability_requirement":5,"irreplaceability":4,"privilege_level":3,"vulnerability_score":1.0,"exposure":1,"attack_likelihood":0.18,"attack_likelihood_status":"synthetic-calibrated","metadata":{"shared_critical_service":true},"provider":"Supabase"}
+  ],
+  "edges": [
+    {"source":"employee-alex","target":"payroll-account","relationship":"owns","attack_probability":0,"blockable":false,"disruption_cost":5,"protocol":"organizational","description":"Ownership is not attacker attribution"},
+    {"source":"payroll-account","target":"payroll-token","relationship":"creates","attack_probability":0.42,"calibration_status":"synthetic-calibrated","blockable":true,"disruption_cost":0.4,"protocol":"OAuth","description":"Revoke the scoped refresh token"},
+    {"source":"payroll-account","target":"payroll-session","relationship":"creates","attack_probability":0.55,"calibration_status":"synthetic-calibrated","blockable":true,"disruption_cost":0.3,"protocol":"OIDC","description":"Revoke the affected session"},
+    {"source":"payroll-token","target":"payroll-session","relationship":"creates","attack_probability":0.65,"calibration_status":"synthetic-calibrated","blockable":true,"disruption_cost":0.3,"protocol":"OAuth","description":"Invalidate the token family"},
+    {"source":"payroll-session","target":"finance-device","relationship":"used_from","attack_probability":0.52,"calibration_status":"synthetic-calibrated","blockable":true,"disruption_cost":0.8,"protocol":"browser","description":"Revoke only sessions originating from the device"},
+    {"source":"finance-device","target":"browser-process","relationship":"controls","attack_probability":0.86,"calibration_status":"synthetic-calibrated","blockable":true,"disruption_cost":1.0,"protocol":"local","description":"Terminate and quarantine the affected process"},
+    {"source":"browser-process","target":"payroll-api","relationship":"accesses","attack_probability":0.72,"calibration_status":"synthetic-calibrated","blockable":true,"disruption_cost":0.8,"protocol":"HTTPS","description":"Require step-up authentication for this session"},
+    {"source":"payroll-session","target":"payroll-api","relationship":"accesses","attack_probability":0.58,"calibration_status":"synthetic-calibrated","blockable":true,"disruption_cost":0.5,"protocol":"HTTPS","description":"Revoke the scoped payroll session"},
+    {"source":"payroll-api","target":"payroll-db","relationship":"accesses","attack_probability":0.70,"calibration_status":"synthetic-calibrated","blockable":true,"disruption_cost":1.4,"protocol":"PostgreSQL","description":"Restrict the workload credential; never shut down the database"},
+    {"source":"payroll-api","target":"payroll-db","relationship":"depends_on","attack_probability":0,"blockable":false,"disruption_cost":5,"protocol":"logical","description":"Payroll API depends on the database"},
+    {"source":"payroll-api","target":"identity-service","relationship":"depends_on","attack_probability":0,"blockable":false,"disruption_cost":5,"protocol":"OIDC","description":"Payroll API depends on shared identity"},
+    {"source":"payroll-api","target":"security-logging","relationship":"reports_to","attack_probability":0,"blockable":false,"disruption_cost":5,"protocol":"HTTPS","description":"Preserve telemetry during containment"}
+  ]
+}

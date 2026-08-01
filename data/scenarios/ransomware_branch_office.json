@@ -7,6 +7,15 @@
     "expected_min_paths": 3,
     "attack_theme": "ransomware",
     "triage": {
+      "prior_calibration_status": "synthetic-calibrated",
+      "edge_calibration_status": "synthetic-calibrated",
+      "initial_alert_entities": ["finance-laptop"],
+      "candidate_entry_entities": ["finance-laptop", "vpn-gateway"],
+      "sensor_profiles": [
+        {"source":"azure-defender","event_type":"session_use","true_positives":94,"false_positives":5,"true_negatives":195,"false_negatives":6,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"},
+        {"source":"azure-defender","event_type":"data_modified","true_positives":98,"false_positives":2,"true_negatives":198,"false_negatives":2,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"},
+        {"source":"azure-sentinel","event_type":"route_discovery","true_positives":78,"false_positives":15,"true_negatives":185,"false_negatives":22,"calibration_status":"synthetic-calibrated","model_version":"fixture-v1"}
+      ],
       "knowledge_items": [
         {"id":"finance-session","kind":"session","subject":"finance-laptop","exposed_by":["finance-laptop","vpn-gateway"],"discoverability":0.9,"sensitivity":0.8},
         {"id":"branch-route","kind":"route","subject":"vpn-gateway","exposed_by":["finance-laptop","vpn-gateway"],"discoverability":0.8,"sensitivity":0.7},
