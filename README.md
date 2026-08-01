@@ -24,6 +24,12 @@ decision-support rankings rather than calibrated execution probabilities.
 Athena remains simulation-only by default and cannot act before evidence
 preservation, containment verification, and authenticated human approval.
 
+## Dashboard preview
+
+![Containment topology showing the selected quarantine, contained segment, reduced attacker reach, crown jewels, and available-service mesh](docs/assets/containment-topology.png)
+
+*The flagship scenario after containment. The dashed green boundary groups the contained segment, orange paths show residual attacker reach, and the blue mesh highlights services that remain available.*
+
 ## What the system does
 
 Given a directed infrastructure graph and an alert location, the system:
