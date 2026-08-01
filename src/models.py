@@ -20,6 +20,7 @@ class AssetNode:
     vulnerability_score: float = 0.0
     exposure: float = 0.0
     compromise_confidence: float = 0.0
+    quarantine_cost: float | None = None
     crown_jewel: bool = False
     status: str = "healthy"
     provider: str = "on-prem"
@@ -58,7 +59,16 @@ class AssetNode:
             raise ValueError(f"{node.id}.vulnerability_score must be between 0 and 10")
         if not 0 <= node.compromise_confidence <= 1:
             raise ValueError(f"{node.id}.compromise_confidence must be between 0 and 1")
+        if node.quarantine_cost is not None and not 0 <= node.quarantine_cost <= 5:
+            raise ValueError(f"{node.id}.quarantine_cost must be between 0 and 5")
         return node
+
+    @property
+    def operational_quarantine_cost(self) -> float:
+        """Return explicit outage cost or a documented 0-5 availability proxy."""
+        if self.quarantine_cost is not None:
+            return self.quarantine_cost
+        return 0.7 * self.availability_requirement + 0.3 * self.business_criticality
 
 
 @dataclass(frozen=True)
@@ -80,3 +90,8 @@ class Relationship:
         if edge.disruption_cost <= 0:
             raise ValueError("disruption_cost must be greater than zero")
         return edge
+
+    @property
+    def success_probability(self) -> float:
+        """Probability an attempted traversal succeeds; not a choice probability."""
+        return self.attack_probability

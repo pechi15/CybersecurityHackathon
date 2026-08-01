@@ -1,4 +1,4 @@
-"""Push, list, or pull containment scenarios in Supabase."""
+"""List, push, or pull workspace-scoped containment scenarios in Supabase."""
 
 from __future__ import annotations
 
@@ -15,10 +15,15 @@ from src.supabase_store import SupabaseGraphStore  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Synchronize containment scenarios with Supabase")
+    parser = argparse.ArgumentParser(
+        description="Synchronize containment scenarios with one Supabase workspace"
+    )
     subcommands = parser.add_subparsers(dest="command", required=True)
     subcommands.add_parser("list", help="list stored scenarios")
-    push = subcommands.add_parser("push", help="replace one stored scenario from JSON")
+    push = subcommands.add_parser(
+        "push",
+        help="atomically replace one unpinned scenario from JSON",
+    )
     push.add_argument("dataset", type=Path)
     pull = subcommands.add_parser("pull", help="download one scenario as JSON")
     pull.add_argument("scenario_id")
@@ -37,7 +42,10 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "pull":
         graph = store.load_graph(args.scenario_id)
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(graph.to_dict(), indent=2) + "\n", encoding="utf-8")
+        args.output.write_text(
+            json.dumps(graph.to_dict(), indent=2) + "\n",
+            encoding="utf-8",
+        )
         print(f"Wrote {args.output}")
     return 0
 
