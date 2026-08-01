@@ -603,6 +603,14 @@ endpoint, and workspace validation. Once an incident references a scenario,
 import a new scenario ID rather than changing the topology beneath historical
 beliefs.
 
+For a disposable project, run
+[supabase/verify_schema.sql](supabase/verify_schema.sql) immediately after the
+fresh-install schema. The verification transaction creates temporary Auth
+principals and then rolls back. It exercises viewer/analyst/approver RLS,
+separation of proposal creation and approval, self-approval denial, append-only
+action events, service-only function grants, PGMQ idempotency and retry, and
+recursive rejection of sensitive queue fields.
+
 ### 3. Deploy Streamlit and workers on Modal
 
 Install and authenticate the Modal CLI, then run the proxy-authenticated,
@@ -710,9 +718,10 @@ python -m pytest tests/test_compromise_inference.py tests/test_graph_correctness
   boundary, but the Streamlit UI has no end-user Auth flow. Its optional
   Supabase mode uses a privileged fixed-workspace server credential behind Modal
   proxy authentication.
-- Applying `supabase/schema.sql` is supported for a fresh project; a production
-  migration chain, backup/restore drill, retention policy, and disaster-recovery
-  runbook still need to be created.
+- The fresh schema and verification transaction have been exercised against
+  hosted Supabase Postgres 17 with PGMQ 1.5.1. A production migration chain,
+  backup/restore drill, retention policy, and disaster-recovery runbook still
+  need to be created.
 - The attack graph currently chooses one attack relationship for a repeated
   source/target pair, and candidate/history/rollout counts are bounded to keep
   dashboard interaction responsive.
@@ -740,6 +749,11 @@ These foundations are implemented on this branch:
    payload bounds, secret rejection, digests, idempotency, visibility timeouts,
    retry state, worker ownership, and result hashes. The worker has no
    infrastructure-response capability.
+6. **Fresh database verification:** a rollback-only SQL check covers RLS,
+   analyst/approver separation, append-only events, restricted function grants,
+   and live PGMQ claim/retry behavior. Queue payload and result filtering now
+   rejects sensitive keys recursively, and the claim upsert uses an
+   unambiguous named constraint.
 
 ## Prioritized power roadmap
 
