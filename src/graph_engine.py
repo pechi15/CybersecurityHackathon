@@ -43,7 +43,18 @@ class ContainmentGraph:
         edges: Iterable[Relationship],
         metadata: dict[str, Any] | None = None,
     ):
-        self.assets = {node.id: node for node in nodes}
+        node_list = list(nodes)
+        seen_ids: set[str] = set()
+        duplicate_ids: set[str] = set()
+        for node in node_list:
+            if node.id in seen_ids:
+                duplicate_ids.add(node.id)
+            seen_ids.add(node.id)
+        if duplicate_ids:
+            duplicates = ", ".join(sorted(duplicate_ids))
+            raise ValueError(f"Duplicate node ID: {duplicates}")
+
+        self.assets = {node.id: node for node in node_list}
         self.relationships = list(edges)
         self.metadata = dict(metadata or {})
         # The same pair can have several meanings (for example, both a

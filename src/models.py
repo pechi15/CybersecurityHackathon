@@ -2,8 +2,38 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from numbers import Real
 from typing import Any
+
+
+def _bounded_number(value: Any, label: str, lower: float, upper: float) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, Real)
+        or not math.isfinite(float(value))
+        or not lower <= float(value) <= upper
+    ):
+        raise ValueError(f"{label} must be a finite number between {lower:g} and {upper:g}")
+    return float(value)
+
+
+def _positive_number(value: Any, label: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, Real)
+        or not math.isfinite(float(value))
+        or value <= 0
+    ):
+        raise ValueError(f"{label} must be a positive finite number")
+    return float(value)
+
+
+def _required_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    return value
 
 
 @dataclass(frozen=True)
@@ -44,6 +74,8 @@ class AssetNode:
             raise ValueError(f"Node is missing required fields: {', '.join(missing)}")
 
         node = cls(**value)
+        for field_name in ("id", "name", "kind", "business_function"):
+            _required_text(getattr(node, field_name), f"node {field_name}")
         for field_name in (
             "business_criticality",
             "data_sensitivity",
@@ -52,15 +84,23 @@ class AssetNode:
             "privilege_level",
             "exposure",
         ):
-            score = getattr(node, field_name)
-            if not 0 <= score <= 5:
-                raise ValueError(f"{node.id}.{field_name} must be between 0 and 5")
-        if not 0 <= node.vulnerability_score <= 10:
-            raise ValueError(f"{node.id}.vulnerability_score must be between 0 and 10")
-        if not 0 <= node.compromise_confidence <= 1:
-            raise ValueError(f"{node.id}.compromise_confidence must be between 0 and 1")
-        if node.quarantine_cost is not None and not 0 <= node.quarantine_cost <= 5:
-            raise ValueError(f"{node.id}.quarantine_cost must be between 0 and 5")
+            _bounded_number(getattr(node, field_name), f"{node.id}.{field_name}", 0, 5)
+        _bounded_number(
+            node.vulnerability_score,
+            f"{node.id}.vulnerability_score",
+            0,
+            10,
+        )
+        _bounded_number(
+            node.compromise_confidence,
+            f"{node.id}.compromise_confidence",
+            0,
+            1,
+        )
+        if node.quarantine_cost is not None:
+            _bounded_number(node.quarantine_cost, f"{node.id}.quarantine_cost", 0, 5)
+        if not isinstance(node.crown_jewel, bool):
+            raise ValueError(f"{node.id}.crown_jewel must be a boolean")
         return node
 
     @property
@@ -85,10 +125,12 @@ class Relationship:
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "Relationship":
         edge = cls(**value)
-        if not 0 <= edge.attack_probability <= 1:
-            raise ValueError("attack_probability must be between 0 and 1")
-        if edge.disruption_cost <= 0:
-            raise ValueError("disruption_cost must be greater than zero")
+        for field_name in ("source", "target", "relationship"):
+            _required_text(getattr(edge, field_name), f"relationship {field_name}")
+        _bounded_number(edge.attack_probability, "attack_probability", 0, 1)
+        _positive_number(edge.disruption_cost, "disruption_cost")
+        if not isinstance(edge.blockable, bool):
+            raise ValueError("blockable must be a boolean")
         return edge
 
     @property

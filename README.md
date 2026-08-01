@@ -6,6 +6,8 @@ Cybersecurity Containment Graph is an incident-response decision-support system 
 
 The project combines asset topology, importance scoring, probabilistic attacker behavior, Bayesian intrusion inference, and impact-aware containment planning in one Python codebase. The Streamlit dashboard makes the result inspectable; it does not automatically enforce a network change.
 
+This repository is a simulation and decision-support prototype. Its bundled probabilities, priors, costs, and observations are synthetic; no recommendation should be treated as a calibrated breach forecast or executed without an authorized human review.
+
 ## What the system does
 
 Given a directed infrastructure graph and an alert location, the system:
@@ -52,7 +54,7 @@ Asset topology + alert
 
 ## Quick start
 
-Python 3.9 or newer is required.
+Python 3.10 or newer is required.
 
 ### macOS or Linux
 
@@ -78,13 +80,22 @@ The dashboard starts with a flagship enterprise incident and includes smaller fo
 - **Balanced** weighs security and continuity evenly;
 - **Protect operations** requires stronger risk reduction before selecting disruptive controls.
 
-Attacker temperature `τ`, entry lookback, telemetry delay, and planning horizon remain available under **Advanced model settings**. The professional light interface leads with the recommended response. Its network view layers directed attack flow from left to right, uses infrastructure-specific node shapes, wraps asset names, separates parallel links, colors nodes by inferred compromise probability, and marks selected quarantines and cuts. The compact default suppresses routine relationship labels and residual percentages while retaining them on hover; **Show full graph annotations** restores every label when needed. Long attack chains are compacted into at most nine visual columns, telemetry sinks are placed after their sources, and navigation controls support pan, zoom, and fit. The default decision overlay maps numbered `D1`, `D2`, and subsequent operations to their exact nodes or edges, highlights attacker-reachable residual routes, and marks assets whose baseline reachability the decision removes. An optional dashed boundary groups every connected, fully contained segment: quarantined assets plus assets whose modeled reachability falls from a material baseline probability to zero after the decision. A separate blue available-service mesh encloses managed, non-quarantined assets and uses a low-crossing spanning backbone, making operational continuity distinct from residual attacker reachability. Analysts can switch between the decision view, only the complete contained or blocked segment, the services and relationships that remain operational, and the residual attack graph; these display filters never change the plan. The **Decision model** panel documents the implemented equations, their variables, bounded-optimality scope, calibration limits, and a live trace of the inputs and objective behind the current recommendation. Switching datasets rebuilds the topology and posterior; response settings remain in place, while an alert node that does not exist in the new graph resets to that dataset's default.
+Attacker temperature `τ`, entry lookback, telemetry delay, and planning horizon are available under **Advanced model settings**. The network tab provides:
+
+- a left-to-right directed topology with infrastructure-specific node shapes, wrapped names, parallel-link separation, pan, zoom, and fit controls;
+- compact annotations by default, with complete relationship labels and residual percentages behind **Show full graph annotations**;
+- `D1`, `D2`, and subsequent labels that map the recommended cuts and quarantines to the graph;
+- an optional contained-segment boundary around quarantined assets and assets whose material baseline reachability falls to zero;
+- an optional blue availability mesh for managed, non-quarantined assets connected by relationships that remain after the selected cuts; its low-crossing backbone is a display aid, not a second optimizer;
+- four display filters: the full model decision, contained or blocked assets, still-operational services, and the residual attack graph.
+
+These view filters do not recalculate the plan. The **Decision model** tab documents the equations and the current objective trace. Switching datasets rebuilds the topology and posterior; response settings remain in place, while an alert node missing from the new graph resets to that dataset's default.
 
 ## Included demonstration datasets
 
 | Dataset | Attack theme | Default alert | Purpose |
 |---|---|---|---|
-| **Flagship enterprise compromise** | Multi-vector enterprise intrusion | CI orchestrator | Main example with 38 assets, 77 directed links, four plausible entry families, seven operational zones, and routes toward seven crown jewels |
+| **Flagship enterprise compromise** | Multi-vector enterprise intrusion | CI orchestrator | Main example with 38 assets, 77 directed links, four entry families, and identity, delivery, cloud, SaaS, data, recovery, and factory routes toward seven crown jewels |
 | Cloud privilege escalation | Identity compromise | Contractor identity | Federation, privileged cloud roles, control-plane access, and audit-log defense |
 | Branch-office ransomware | Ransomware | Finance laptop | File-share encryption, ERP propagation, and immutable-backup protection |
 | Malicious open-source dependency | Software supply chain | Compromised package | Source, build, registry, production, database, and secret-vault exposure |
@@ -97,15 +108,20 @@ The code deliberately avoids calling every edge number “the probability.” Fo
 
 ### 1. Attacker choice probability
 
-The attacker selects among currently available actions using an entropy-regularized softmax:
+The shared softmax primitive converts expected action values into an entropy-regularized mixed policy:
 
 ```text
-                       exp(Q_A(b, h, u→v) / τ)
-P(choose u→v | h) = ─────────────────────────────
-                     Σ exp(Q_A(b, h, u→w) / τ)
+                       exp(Q_A(b, h, a) / τ)
+P(choose a | h) = ─────────────────────────
+                   Σ exp(Q_A(b, h, a′) / τ)
 ```
 
-`Q_A` is an attacker-visible expected value based on its belief `b` and history `h`. It is not automatically the true target importance. In the current opaque-destination model, indistinguishable unvisited targets receive the same expected value and therefore equal initial choice probability.
+`Q_A` must be based on attacker-visible information, not hidden true target importance. The repository uses the softmax in two explicitly different contexts:
+
+- `graph_agent/core.py` and `full_information_transitions()` provide the original defender-side graph transform. They softmax true target importance independently over each source node's outgoing directed edges, so each source's choice probabilities sum to one.
+- The containment rollout treats every previously compromised node as a persistent foothold and chooses one attempted edge per timestep across the complete feasible foothold action set. In the current opaque-destination surrogate, every unvisited asset receives the mean normalized importance of all unvisited assets, while revisiting an already compromised target receives zero immediate value. Indistinguishable unseen destinations therefore receive equal choice probability.
+
+The global mean is a deliberately simple prior supplied by the model, not knowledge that the attacker has discovered the complete topology.
 
 The softmax follows from maximizing expected action value plus an entropy term:
 
@@ -126,45 +142,15 @@ P(success | edge attempted)
 
 It is an independent topology estimate and does not need to sum to one across outgoing edges. In code it is also exposed as `Relationship.success_probability`.
 
-### What Supabase deploys
+### 3. Effective transition probability
 
-Supabase is the triage agent's **control plane**, not the host for the current
-Python/Streamlit application. It provides Postgres, Auth/RLS, Realtime, and the
-durable analysis queue. Supabase Edge Functions use TypeScript/Deno and are a
-good fit for small authenticated webhooks, but the Python UI and long-running
-analysis jobs should run on Modal (or locally during development).
-
-The Azure-disabled shared-demo topology is:
+Choice and exploit success remain separate. Their product is the probability of moving over a particular edge during one attempt:
 
 ```text
-Analyst browser
-    -> Streamlit on Modal
-        -> Supabase Auth + Postgres/RLS + Realtime
-
-Ossprey webhook ----\
-                     -> Supabase observations + triage_jobs queue
-Overmind webhook ---/                 |
-                                      v
-                              Modal triage workers
-                                      |
-                                      v
-                              Supabase -> live UI
+P(move u→v | h) = P(choose u→v | h) × P(success | u→v attempted)
 ```
 
-Supabase should contain redacted case data, hashes, decisions, and unsigned
-evidence references. It is not a malware sandbox or a forensic WORM store. Raw
-malware, secrets, complete logs, and evidence-bearing originals belong in a
-separate immutable forensic store. For the current Azure-disabled MVP, use the
-included fixtures and store only sanitized metadata in Supabase.
-
-### Deployment modes
-
-| Mode | Components | External mutation |
-|---|---|---|
-| Local demo | Streamlit + scenario fixtures | None |
-| Shared demo | Modal-hosted Streamlit/workers + Supabase | None; simulation only |
-| Sponsor-connected shadow mode | Shared demo + read-only Ossprey/Overmind feeds | None; recommendations only |
-| Approved response mode (future) | Independent policy gate + trusted executor | Explicitly approved, scoped actions only |
+In the original per-source transform, effective outgoing movement probabilities can sum to less than one. In the containment rollout, choice probability sums to one across the feasible persistent-foothold actions. In both cases, failed-attempt mass leaves the compromised footprint unchanged and consumes one modeled timestep.
 
 ## Importance rubric
 
@@ -218,33 +204,26 @@ P(attacker is currently at node)
 P(node is already compromised)
 ```
 
+The convenience model's global detection-rate factor is identical for every candidate history and therefore cancels during posterior normalization. Telemetry-delay decay does change relative history weights. Production sensor reliability must be represented with state- or sensor-specific detection likelihoods through the lower-level inference primitive.
+
 The complete Bayes derivation, recursive belief update, entropy-softmax proof, and Stackelberg derivation are documented beside executable reference functions in [graph_agent/containment_game.py](graph_agent/containment_game.py).
 
 ## Containment objective
 
 For a candidate static containment action `d`, the planner estimates future first-compromise loss over a finite horizon. A node earns attacker value only on its first compromise, so cycles cannot manufacture repeated reward.
 
-Per-step system impact is modeled as:
+For the dashboard's static decision window, system impact is modeled as:
 
 ```text
 C_sys(d) = Σ node quarantine costs + Σ directed edge-cut costs
 ```
 
-Each sponsor has one bounded responsibility. The deterministic triage core can
-still run when any sponsor integration is unavailable.
+The implemented normalized defender objective is:
 
-| Technology | Runtime role | Data it contributes or owns | Explicit boundary |
-|---|---|---|---|
-| **Supabase** | Case-management control plane | Incidents, redacted observations, beliefs, proposals, approval/audit events, Auth/RLS, Realtime, and `triage_jobs` | Does not run heavy Python analysis or untrusted artifacts; browser code never receives the secret/service key |
-| **Modal** | Python application and compute plane | Streamlit hosting, seeded graph rollouts, integrity batches, and isolated analysis of approved non-secret artifacts | Artifact sandboxes receive no production action credentials and have network access disabled |
-| **Overmind** | Dependency and change-risk sensor | Live cloud/Kubernetes relationships, proposed-change blast radius, and stale-graph checks before approval | Enriches topology; it is not the primary compromise detector or action executor |
-| **Ossprey Security** | Software-supply-chain sensor | Malicious-package findings and package-to-repository/build/image/deployment relationships | Covers package and build risk, not general endpoint or network telemetry |
-| **Cursor** | Developer tooling only | Helps teammates implement connectors, fixtures, and tests | Has no production runtime role and receives no production secrets or raw incident evidence |
-| **Azure** | Disabled/optional adapter in this version | None required for the local or shared demo | Keep the adapter inert; the MVP must work without an Azure subscription or licence |
-
-The initial MVP stays local and deterministic so it can be demonstrated without
-sponsor credentials. Fixture-backed integrations replace or enrich sample JSON
-without changing the core engine.
+```text
+                 expected compromise loss under d
+J_D(d) = ─────────────────────────────────────────────────
+                      total modeled importance
 
                          system impact of d
          + λ × ─────────────────────────────────────
@@ -258,9 +237,9 @@ d* = argmin J_D(d)
       d
 ```
 
-This is a finite-horizon quantal-response Stackelberg approximation. It is exact among the candidate operations and action count shown in the UI; it is not a claim of a global infinite-horizon equilibrium.
+This is a finite-horizon quantal-response Stackelberg approximation. It is exact only among the generated candidate operations and combinations within the action budget. The current candidate generator includes up to three sufficiently likely compromised-node quarantines and then ranks blockable attack edges reachable within the planning horizon, capped by the scenario's candidate limit. It is not a claim of a global infinite-horizon equilibrium or a classical minimum cut.
 
-The plan also reports strict-containment coverage across posterior scenarios. Strict containment means the modeled current attacker cannot reach any node outside its already-compromised footprint after the action. A risk-balanced plan can intentionally have lower coverage when the operational cost of stricter containment is too high.
+The plan also reports strict-containment coverage across posterior scenarios. Strict containment means no persistent foothold in a modeled hidden state can structurally reach a node outside that state's already-compromised footprint after the action. This coverage check is not probability- or horizon-weighted; it is a stronger structural reachability test on the filtered attack graph. A risk-balanced plan can intentionally have lower coverage when the operational cost of stricter containment is too high.
 
 ## Python API
 
@@ -296,6 +275,19 @@ The original JSON-to-softmax CLI remains available as the shared full-informatio
 ```bash
 python -m graph_agent graph.json -o probability-graph.json
 ```
+
+The CLI input is intentionally smaller than the infrastructure scenario schema. It accepts numeric node importance values and directed endpoint pairs:
+
+```json
+{
+  "directed": true,
+  "temperature": 1.0,
+  "nodes": {"A": 2, "B": 5, "C": 3},
+  "edges": [["A", "B"], ["A", "C"], ["C", "A"]]
+}
+```
+
+It writes `source`, `target`, and per-source softmax `probability` records. The richer files under `data/` cannot be passed directly to this CLI because they store scoring factors and relationship objects rather than precomputed importance values and endpoint pairs.
 
 ## Topology data
 
@@ -349,24 +341,30 @@ Directed relationships contain attack and operational properties:
 }
 ```
 
-Only relationships in the attack-capable allowlist participate in traversal. Operational dependencies can remain in the visual graph with a success probability of zero.
+Only `administers`, `authenticates_to`, `can_connect_to`, `controls`, `replicates_to`, `supplies_code_to`, `triggers`, and `trusts` participate in the attack graph. The engine also omits attack-capable relationships whose conditional success probability is below `0.05`. Other operational relationships remain available to scoring and visualization but do not permit attacker traversal. When several attack relationships share the same ordered source/target pair, the current attack graph retains the one with the highest conditional success probability.
 
 ## Project structure
 
 ```text
 app.py                              Unified Streamlit dashboard
-data/sample_topology.json           Cross-cloud demonstration topology
+data/sample_topology.json           Flagship enterprise demonstration topology
 data/scenarios/                     Additional incident datasets
-src/models.py                       Assets and relationship validation
-src/graph_engine.py                 Topology, scoring, paths, and blast radius
-src/containment_planner.py          Belief adapter and bounded optimizer
-src/datasets.py                     Local scenario discovery and validation
-src/supabase_store.py               Workspace-scoped optional scenario adapter
 graph_agent/core.py                 Shared directed softmax primitive
 graph_agent/containment_game.py     Formula derivations and game primitives
 graph_agent/cli.py                  JSON probability CLI
-supabase/schema.sql                 Tenant-scoped optional persistence
+src/models.py                       Asset and relationship validation
+src/graph_engine.py                 Topology, scoring, paths, and blast radius
+src/containment_planner.py          Bayesian belief adapter and bounded optimizer
+src/datasets.py                     Local scenario discovery and validation
+src/triage.py                       Post-containment workflow and simulation executor
+src/integrity.py                    Integrity manifests and Merkle comparison
+src/triage_integrations.py          Vendor/executor contracts and local rollout helper
+src/supabase_store.py               Workspace-scoped graph persistence adapter
+src/triage_store.py                 Redacted triage persistence adapter
+scripts/triage_demo.py              Non-interactive triage replay
 scripts/supabase_sync.py            Trusted scenario list/push/pull CLI
+modal_triage.py                     Optional network-blocked static artifact function
+supabase/schema.sql                 Experimental persistence schema draft
 .streamlit/secrets.toml.example     Server-side connection template
 tests/                              Unit, integration, and dashboard tests
 ```
@@ -375,13 +373,15 @@ tests/                              Unit, integration, and dashboard tests
 
 ## Post-containment triage agent
 
-The **Post-containment triage** tab implements the simulation-first
-deny/deceive/devalue/recover workflow after the graph has contained a modeled
-incident. It preserves an evidence checkpoint, verifies containment, replays
-redacted Azure/Ossprey-style observations, estimates what the attacker may
-have learned, detects modeled integrity changes, and ranks reversible response
-actions. Every response requires explicit analyst approval and the built-in
-executor has no external side effects.
+The **Post-containment triage** tab implements an analyst-driven,
+simulation-first deny/deceive/devalue/recover workflow. It does not infer that
+containment has been verified merely because the graph planner produced a plan:
+the demo analyst must preserve an evidence checkpoint and explicitly confirm
+containment before assessment and proposals are enabled. It then replays
+fixture observations, estimates what the attacker may have learned, surfaces
+modeled integrity changes, and ranks reversible response actions. Every
+execution requires explicit analyst approval, and the dashboard uses the
+in-memory `SimulationResponseExecutor`, which has no external side effects.
 
 The deterministic core in `src/triage.py` provides:
 
@@ -393,31 +393,32 @@ The deterministic core in `src/triage.py` provides:
 
 Run a non-interactive replay with:
 
-```powershell
+```bash
 python scripts/triage_demo.py data/scenarios/supply_chain_compromise.json
 ```
 
 The scenario fixtures include modeled observations, attacker-knowledge ground
 truth, and integrity findings. They contain no credentials or malware.
 
-### Integration boundaries
+### Integration status and boundaries
 
-- **Azure Defender/Sentinel:** `AzureDefenderSignalSource` accepts redacted,
-  read-only events from an injected transport. `AzureManagedIdentityExecutor`
-  accepts no credential, is disabled by default, and permits only approved,
-  reversible v1 actions when hosted behind an Azure managed-identity function.
-- **Ossprey:** `OsspreySignalSource` implements the normalized event boundary
-  while authenticated vendor API access remains optional.
-- **Overmind:** `OvermindObservationSource` accepts redacted blast-radius or
-  dependency-change observations. The existing graph is the local fallback.
-- **Supabase:** `SupabaseTriageStore` persists redacted observations, knowledge
-  beliefs, proposals, approvals, and append-only action events. Apply the
-  expanded `supabase/schema.sql` to create the triage tables, Realtime tables,
-  and durable `triage_jobs` queue.
-- **Modal:** `LocalMonteCarloBackend` provides deterministic local rollouts.
-  The optional `modal_triage.py` deployment performs bounded static inspection
-  in a single-use, network-blocked restricted function and never executes the
-  artifact:
+The local application and fixtures require no sponsor credentials. The current
+repository contains integration contracts and prototypes, not turnkey live
+connectors:
+
+| Component | Implemented in this repository | Not implemented here |
+|---|---|---|
+| Azure Defender/Sentinel | `AzureDefenderSignalSource` normalizes redacted events supplied by an injected callable | Authentication, polling, webhooks, and a production Azure transport |
+| Ossprey Security | `OsspreySignalSource` uses the same hashed, redacted event contract | Authenticated vendor API access and automatic topology enrichment |
+| Overmind | `OvermindObservationSource` accepts redacted observations from an injected callable | Live dependency discovery, change-risk queries, and graph synchronization |
+| Azure response | `AzureManagedIdentityExecutor` defines preview, submit, and verification boundaries; it is disabled by default and allowlists three reversible action types | Azure hosting, managed-identity/RBAC configuration, and wiring into the Streamlit demo |
+| Modal | `modal_triage.py` defines one network-blocked static artifact-analysis function; `LocalMonteCarloBackend` runs deterministic rollouts locally | Streamlit hosting, remote graph workers, artifact acquisition, and production orchestration |
+| Supabase | Tested Python adapter contracts for workspace-scoped topology reads/replacement and redacted triage writes | A production-ready combined migration and end-user authentication in the app |
+| Cursor | Development tooling only | Any production runtime role |
+
+The optional Modal function validates an uploaded byte string against its SHA-256
+and extracts bounded printable strings and ZIP metadata. It does not execute the
+artifact:
 
 ```powershell
 pip install -e ".[modal]"
@@ -425,10 +426,11 @@ modal deploy modal_triage.py
 ```
 
 Raw evidence, malware, signed evidence URLs, and secrets must remain in Azure.
-Supabase holds only hashes and unsigned evidence pointers; Modal must never
-receive Azure action credentials or production secrets. Defensive decoys are
-inert, non-privileged, egress-blocked, time-limited, and confined to assets the
-defender owns. The project does not contact or modify attacker infrastructure.
+If Supabase is used, it should hold only sanitized control-plane metadata,
+hashes, and unsigned evidence pointers. Modal must never receive Azure action
+credentials or production secrets. Defensive decoys are modeled as inert,
+non-privileged, egress-blocked, time-limited records on defender-owned assets.
+The included application does not contact or modify attacker infrastructure.
 
 ## Tests
 
@@ -437,20 +439,39 @@ Install test and dashboard dependencies, then run the complete suite:
 ```bash
 pip install -r requirements-dev.txt
 python -m pytest -q
-python -m unittest discover -s tests -v
 ```
 
-[supabase/schema.sql](supabase/schema.sql) stores workspaces and roles, multiple scenario snapshots, directed assets and relationships, incidents and observations, full-precision Bayesian belief snapshots, containment plans, actions, and analyst approval fields. Composite foreign keys prevent an incident or analysis record from being attached across workspaces or to the wrong topology.
+`python -m unittest discover -s tests -v` also runs the 14 legacy
+`unittest.TestCase` tests, but it does not collect the full pytest suite.
 
-### Setup
+## Optional Supabase persistence (experimental)
 
-1. Create a fresh Supabase project and review [supabase/schema.sql](supabase/schema.sql) before running it in the SQL editor. For a nonfresh project, write a versioned migration; `CREATE TABLE IF NOT EXISTS` cannot transform an older schema safely.
-2. Create a workspace and retain its UUID.
-3. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and set `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, and `SUPABASE_WORKSPACE_ID`, or set the same server environment variables.
-4. Install the optional client with `python -m pip install -e '.[supabase]'`. A normal `requirements.txt` installation already includes it.
-5. Start Streamlit and choose **Supabase** under **Topology source**. The dashboard lists and loads scenarios but does not write them.
+`SupabaseGraphStore` implements workspace-scoped scenario listing, paginated
+graph loading, and atomic replacement through a `replace_graph_scenario` RPC.
+The sidebar's **Supabase** topology source only reads. Separately, the
+dashboard's **Supabase** tab currently exposes explicit buttons that call graph
+replacement and redacted triage-case writes using the configured backend key.
+Because the app has no end-user authentication or authorization prompt, do not
+enable those controls on an untrusted deployment.
 
-Use the trusted CLI to synchronize scenario JSON:
+The included [supabase/schema.sql](supabase/schema.sql) is currently a schema
+design draft, not a deployable one-shot migration. It contains an invalid extra
+primary-key declaration on `workspaces` and later reuses `incidents`,
+`observations`, and `belief_snapshots` for an incompatible triage schema.
+`CREATE TABLE IF NOT EXISTS` cannot reconcile those definitions. Do **not** run
+the file unmodified against a Supabase project. Split the graph-analysis and
+triage tables into compatible, versioned, workspace-scoped migrations before
+enabling either dashboard write button.
+
+The following configuration and CLI commands describe the implemented adapter
+contract and are usable only after a compatible reviewed schema has been
+deployed:
+
+1. Copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`, or use server environment variables.
+2. Set `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, and `SUPABASE_WORKSPACE_ID`. `SUPABASE_SERVICE_ROLE_KEY` is accepted as a legacy key name by the Python adapter, but the Streamlit configuration currently expects `SUPABASE_SECRET_KEY`.
+3. Install the client with `python -m pip install -e '.[supabase]'`; `requirements.txt` already includes it for the dashboard setup above.
+
+Use the administrative CLI to synchronize scenario JSON:
 
 ```bash
 python scripts/supabase_sync.py list
@@ -458,15 +479,17 @@ python scripts/supabase_sync.py push data/scenarios/ransomware_branch_office.jso
 python scripts/supabase_sync.py pull ransomware_branch_office exported.json
 ```
 
-Replacement is a single PostgreSQL RPC transaction. It validates duplicate keys and endpoints, scopes every row to the configured workspace, and rolls back on failure. A scenario becomes pinned when an incident references it; import a new scenario ID instead of changing the topology underneath a historical belief or plan.
+The graph replacement adapter sends all assets and relationships to one RPC and
+supports optimistic revision checking. Its intended database contract rejects
+unknown endpoints, scopes rows to the configured workspace, and pins a scenario
+once an analysis incident references it. The current app does not persist the
+Bayesian containment posterior or selected containment plan. Its separate
+triage-store adapter writes redacted case state only and still requires the
+schema conflict above to be resolved.
 
-### Security and persistence scope
-
-The schema stores security importance separately from node quarantine cost and stores conditional traversal success separately from model-produced attacker choice. Row-level security distinguishes viewer, analyst, and owner operations, and incident analysis records are append-only for normal authenticated clients.
-
-The current Streamlit app has no end-user login. Its optional backend secret stays on the server and bypasses row-level security, so remote access must be limited to the fixed configured workspace and a trusted deployment. Never place the secret in browser fields or commit `.streamlit/secrets.toml`. The dashboard is intentionally read-only; only the explicit administrative CLI invokes scenario replacement.
-
-The database schema can hold incidents, beliefs, and plans, but this MVP does not yet save dashboard analyses. A later save workflow should create an incident explicitly and persist full-precision posterior states—not rounded display rows—only after analyst intent.
+The backend key remains server-side and bypasses row-level security. Never put
+it in browser fields or commit `.streamlit/secrets.toml`; restrict any configured
+deployment to trusted operators and one intended workspace.
 
 ## Current limits
 
@@ -476,12 +499,18 @@ The database schema can hold incidents, beliefs, and plans, but this MVP does no
 - Previously compromised nodes are treated as persistent active footholds unless quarantined; credential revocation and loss of access are not yet modeled as separate actions.
 - The attack graph currently chooses one attack relationship for a repeated source/target pair.
 - Candidate counts are capped to keep dashboard interaction responsive.
+- The availability mesh treats every non-cut relationship between managed,
+  non-quarantined assets as operationally available; it is a visualization, not
+  a service-health or dependency-failure simulation.
+- Supabase adapters are implemented and unit tested against fake clients, but
+  the bundled combined SQL draft must be corrected before deployment.
 - Suggested actions must be reviewed by a human and translated into real controls through an authorized response process.
 
 ## Roadmap
 
-1. Add CSV/JSON import and an analyst form for nodes and connections.
-2. Connect the read-only Azure, Overmind, and Ossprey adapters to licensed environments.
-3. Deploy the managed-identity Azure response function and validate dry runs in a test subscription.
-4. Calibrate transition and sensor likelihoods from labeled incident replays.
-5. Exercise restoration, rollback, and containment-escape runbooks with responders.
+1. Split and repair the Supabase schema as versioned, workspace-scoped migrations; add authenticated operator authorization before exposing writes.
+2. Add CSV/JSON import and an analyst form for nodes and connections.
+3. Connect the read-only Azure, Overmind, and Ossprey contracts to licensed test environments.
+4. Deploy the managed-identity Azure response function and validate dry runs in a test subscription.
+5. Calibrate transition and sensor likelihoods from labeled incident replays.
+6. Exercise restoration, rollback, and containment-escape runbooks with responders.

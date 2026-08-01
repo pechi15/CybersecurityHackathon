@@ -54,3 +54,39 @@ def test_unknown_edge_endpoint_is_rejected() -> None:
     payload["edges"].append({"source": "missing", "target": "internet", "relationship": "trusts"})
     with pytest.raises(ValueError, match="Unknown endpoint"):
         ContainmentGraph.from_dict(payload)
+
+
+def test_duplicate_node_ids_are_rejected_instead_of_silently_overwritten() -> None:
+    payload = json.loads(
+        (ROOT / "data" / "scenarios" / "supply_chain_compromise.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    payload["nodes"].append(dict(payload["nodes"][0]))
+
+    with pytest.raises(ValueError, match="Duplicate node ID"):
+        ContainmentGraph.from_dict(payload)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("attack_probability", float("nan"), "attack_probability"),
+        ("disruption_cost", float("inf"), "disruption_cost"),
+        ("blockable", "false", "blockable"),
+    ],
+)
+def test_invalid_relationship_values_are_rejected_before_planning(
+    field: str,
+    value: object,
+    message: str,
+) -> None:
+    payload = json.loads(
+        (ROOT / "data" / "scenarios" / "supply_chain_compromise.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    payload["edges"][0][field] = value
+
+    with pytest.raises(ValueError, match=message):
+        ContainmentGraph.from_dict(payload)
