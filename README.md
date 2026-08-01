@@ -59,6 +59,46 @@ python scripts/supabase_sync.py pull ransomware_branch_office downloaded.json
 
 The integration deliberately uses a backend secret key and denies `anon` and `authenticated` access in the starter schema. The key stays in the Python process and Supabase's secret/service role bypasses Row Level Security, so it must never be exposed to frontend code.
 
+### What Supabase deploys
+
+Supabase is the triage agent's **control plane**, not the host for the current
+Python/Streamlit application. It provides Postgres, Auth/RLS, Realtime, and the
+durable analysis queue. Supabase Edge Functions use TypeScript/Deno and are a
+good fit for small authenticated webhooks, but the Python UI and long-running
+analysis jobs should run on Modal (or locally during development).
+
+The Azure-disabled shared-demo topology is:
+
+```text
+Analyst browser
+    -> Streamlit on Modal
+        -> Supabase Auth + Postgres/RLS + Realtime
+
+Ossprey webhook ----\
+                     -> Supabase observations + triage_jobs queue
+Overmind webhook ---/                 |
+                                      v
+                              Modal triage workers
+                                      |
+                                      v
+                              Supabase -> live UI
+```
+
+Supabase should contain redacted case data, hashes, decisions, and unsigned
+evidence references. It is not a malware sandbox or a forensic WORM store. Raw
+malware, secrets, complete logs, and evidence-bearing originals belong in a
+separate immutable forensic store. For the current Azure-disabled MVP, use the
+included fixtures and store only sanitized metadata in Supabase.
+
+### Deployment modes
+
+| Mode | Components | External mutation |
+|---|---|---|
+| Local demo | Streamlit + scenario fixtures | None |
+| Shared demo | Modal-hosted Streamlit/workers + Supabase | None; simulation only |
+| Sponsor-connected shadow mode | Shared demo + read-only Ossprey/Overmind feeds | None; recommendations only |
+| Approved response mode (future) | Independent policy gate + trusted executor | Explicitly approved, scoped actions only |
+
 ## Importance rubric
 
 | Factor | Weight | Scale |
@@ -85,12 +125,21 @@ Relationships are typed and directed: `can_connect_to`, `authenticates_to`, `adm
 
 ## Sponsor-aligned architecture
 
-- **Overmind:** import real cloud/Kubernetes resources and dependency relationships; use blast-radius ideas to enrich structural importance.
-- **Ossprey Security:** turn malicious or suspicious open-source packages into supply-chain signals on repositories, CI runners, images, and deployed services.
-- **Supabase:** persist asset and relationship tables, incident snapshots, and analyst decisions. A starter schema is in `supabase/schema.sql`.
-- **Modal:** run large path searches, Monte Carlo propagation simulations, or batch risk recomputation as scalable Python jobs.
+Each sponsor has one bounded responsibility. The deterministic triage core can
+still run when any sponsor integration is unavailable.
 
-The initial MVP stays local and deterministic so it can be demonstrated without sponsor credentials. Integrations can replace or enrich the sample JSON without changing the core engine.
+| Technology | Runtime role | Data it contributes or owns | Explicit boundary |
+|---|---|---|---|
+| **Supabase** | Case-management control plane | Incidents, redacted observations, beliefs, proposals, approval/audit events, Auth/RLS, Realtime, and `triage_jobs` | Does not run heavy Python analysis or untrusted artifacts; browser code never receives the secret/service key |
+| **Modal** | Python application and compute plane | Streamlit hosting, seeded graph rollouts, integrity batches, and isolated analysis of approved non-secret artifacts | Artifact sandboxes receive no production action credentials and have network access disabled |
+| **Overmind** | Dependency and change-risk sensor | Live cloud/Kubernetes relationships, proposed-change blast radius, and stale-graph checks before approval | Enriches topology; it is not the primary compromise detector or action executor |
+| **Ossprey Security** | Software-supply-chain sensor | Malicious-package findings and package-to-repository/build/image/deployment relationships | Covers package and build risk, not general endpoint or network telemetry |
+| **Cursor** | Developer tooling only | Helps teammates implement connectors, fixtures, and tests | Has no production runtime role and receives no production secrets or raw incident evidence |
+| **Azure** | Disabled/optional adapter in this version | None required for the local or shared demo | Keep the adapter inert; the MVP must work without an Azure subscription or licence |
+
+The initial MVP stays local and deterministic so it can be demonstrated without
+sponsor credentials. Fixture-backed integrations replace or enrich sample JSON
+without changing the core engine.
 
 ## Directed probability agent
 
@@ -143,20 +192,75 @@ executable reference functions for first-alert posterior inference, sequential
 Bayesian belief updates, defender marginals, attacker mixed strategies, system
 impact, and discounted attacker/defender payoffs.
 
+## Post-containment triage agent
+
+The **Post-containment triage** tab implements the simulation-first
+deny/deceive/devalue/recover workflow after the graph has contained a modeled
+incident. It preserves an evidence checkpoint, verifies containment, replays
+redacted Azure/Ossprey-style observations, estimates what the attacker may
+have learned, detects modeled integrity changes, and ranks reversible response
+actions. Every response requires explicit analyst approval and the built-in
+executor has no external side effects.
+
+The deterministic core in `src/triage.py` provides:
+
+- The incident state machine and hard evidence/containment gates
+- Noisy-OR knowledge inference over graph reachability and sensor evidence
+- MITRE-tactic evidence timelines, integrity manifests, and Merkle roots
+- Expected-loss action ranking, bounded greedy bundles, and entropy-based canary placement
+- Approval, idempotency, simulated execution, verification, and analyst-only closure
+
+Run a non-interactive replay with:
+
+```powershell
+python scripts/triage_demo.py data/scenarios/supply_chain_compromise.json
+```
+
+The scenario fixtures include modeled observations, attacker-knowledge ground
+truth, and integrity findings. They contain no credentials or malware.
+
+### Integration boundaries
+
+- **Azure Defender/Sentinel:** `AzureDefenderSignalSource` accepts redacted,
+  read-only events from an injected transport. `AzureManagedIdentityExecutor`
+  accepts no credential, is disabled by default, and permits only approved,
+  reversible v1 actions when hosted behind an Azure managed-identity function.
+- **Ossprey:** `OsspreySignalSource` implements the normalized event boundary
+  while authenticated vendor API access remains optional.
+- **Overmind:** `OvermindObservationSource` accepts redacted blast-radius or
+  dependency-change observations. The existing graph is the local fallback.
+- **Supabase:** `SupabaseTriageStore` persists redacted observations, knowledge
+  beliefs, proposals, approvals, and append-only action events. Apply the
+  expanded `supabase/schema.sql` to create the triage tables, Realtime tables,
+  and durable `triage_jobs` queue.
+- **Modal:** `LocalMonteCarloBackend` provides deterministic local rollouts.
+  The optional `modal_triage.py` deployment performs bounded static inspection
+  in a single-use, network-blocked restricted function and never executes the
+  artifact:
+
+```powershell
+pip install -e ".[modal]"
+modal deploy modal_triage.py
+```
+
+Raw evidence, malware, signed evidence URLs, and secrets must remain in Azure.
+Supabase holds only hashes and unsigned evidence pointers; Modal must never
+receive Azure action credentials or production secrets. Defensive decoys are
+inert, non-privileged, egress-blocked, time-limited, and confined to assets the
+defender owns. The project does not contact or modify attacker infrastructure.
+
 ## Tests
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q
+python -m pytest -q
 python -m unittest discover -s tests -v
 ```
 
 ## Next competition milestones
 
 1. Add CSV/JSON import and an analyst form for nodes and connections.
-2. Feed calculated importance into `graph_agent` to estimate candidate transition probabilities.
-3. Import Overmind infrastructure snapshots or source output.
-4. Ingest Ossprey supply-chain findings as likelihood evidence.
-5. Persist incident snapshots and feedback in Supabase.
-6. Run probabilistic blast-radius simulations on Modal.
-7. Add operational dependency constraints so essential services, quorum, logging, and forensic access remain available.
+2. Connect the read-only Azure, Overmind, and Ossprey adapters to licensed environments.
+3. Deploy the managed-identity Azure response function and validate dry runs in a test subscription.
+4. Calibrate transition and sensor likelihoods from labeled incident replays.
+5. Exercise restoration, rollback, and containment-escape runbooks with responders.

@@ -5,7 +5,25 @@
     "description": "A malicious package reaches source control, CI, the container registry, production, and secrets.",
     "default_compromised": "oss-package",
     "expected_min_paths": 2,
-    "attack_theme": "software supply chain"
+    "attack_theme": "software supply chain",
+    "triage": {
+      "knowledge_items": [
+        {"id":"malicious-package-behavior","kind":"package","subject":"oss-package","exposed_by":["oss-package","developer","source-repo"],"discoverability":0.95,"sensitivity":0.8},
+        {"id":"repository-source","kind":"source_code","subject":"source-repo","exposed_by":["developer","source-repo","ci-runner"],"discoverability":0.8,"sensitivity":0.85},
+        {"id":"ci-registry-credential","kind":"credential","subject":"ci-runner","exposed_by":["source-repo","ci-runner"],"discoverability":0.75,"sensitivity":1.0},
+        {"id":"customer-data-schema","kind":"schema","subject":"customer-db","exposed_by":["customer-api","customer-db"],"discoverability":0.65,"sensitivity":1.0},
+        {"id":"production-secrets","kind":"credential","subject":"secrets-vault","exposed_by":["prod-cluster","secrets-vault"],"discoverability":0.7,"sensitivity":1.0}
+      ],
+      "observations": [
+        {"id":"oss-001","observed_at":"2026-08-01T09:00:00Z","source":"ossprey","event_type":"package_execution","entity_ids":["oss-package","developer"],"confidence":0.98,"severity":5,"evidence_uri":"fixture://ossprey/oss-001","metadata":{"duration_seconds":600,"package":"demo-malicious-package"}},
+        {"id":"az-oss-002","observed_at":"2026-08-01T09:03:00Z","source":"azure-defender","event_type":"source_access","entity_ids":["source-repo","ci-runner"],"confidence":0.86,"severity":4,"evidence_uri":"fixture://azure/az-oss-002","metadata":{"duration_seconds":420}},
+        {"id":"az-oss-003","observed_at":"2026-08-01T09:06:00Z","source":"azure-defender","event_type":"credential_access","entity_ids":["ci-runner"],"confidence":0.9,"severity":5,"evidence_uri":"fixture://azure/az-oss-003","metadata":{"duration_seconds":180}}
+      ],
+      "integrity_findings": [
+        {"id":"integrity-image-1","subject":"image-registry","path":"customer-api/latest/manifest.json","status":"modified","expected_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","actual_sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","evidence_uri":"fixture://evidence/image-manifest","clean_version_uri":"fixture://clean/image-manifest","evidence_copy_preserved":true}
+      ],
+      "ground_truth":{"learned_items":["malicious-package-behavior","repository-source","ci-registry-credential"]}
+    }
   },
   "nodes": [
     {"id":"package-registry","name":"Public Package Registry","kind":"external","business_function":"Dependency distribution","business_criticality":0,"data_sensitivity":0,"availability_requirement":0,"irreplaceability":0,"privilege_level":0,"exposure":5,"provider":"external"},
