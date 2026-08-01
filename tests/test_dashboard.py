@@ -55,16 +55,26 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
         "Protect operations",
     ]
     assert [tab.label for tab in app.tabs] == [
-        "Network",
-        "Response plan",
-        "Attacker belief",
+        "Realm map",
+        "Athena · Protection",
+        "Themis · Belief",
         "Attack paths",
         "Assets",
         "Scenario",
-        "Post-containment triage",
+        "Themis · Triage",
         "Supabase",
         "Decision model",
     ]
+    olympus_markup = "\n".join(markdown.value for markdown in app.markdown)
+    for narrative_label in (
+        "Project Olympus",
+        "The Realm · Control plane",
+        "The Judge · Triage agent",
+        "The General · Protection agent",
+        "Themis weighs evidence",
+        "Athena stages containment",
+    ):
+        assert narrative_label in olympus_markup
     assert any(
         "Recommended response" in markdown.value for markdown in app.markdown
     )
