@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from numbers import Real
 from typing import Hashable, Iterable, Mapping, Sequence
 
 
@@ -15,7 +16,7 @@ class ProbabilisticEdge:
 
 
 def softmax_edge_probabilities(
-    nodes: Mapping[Hashable, int],
+    nodes: Mapping[Hashable, float],
     edges: Iterable[Sequence[Hashable]],
     *,
     temperature: float = 1.0,
@@ -31,8 +32,12 @@ def softmax_edge_probabilities(
         raise ValueError("temperature must be a positive finite number")
 
     for node_id, importance in nodes.items():
-        if isinstance(importance, bool) or not isinstance(importance, int):
-            raise ValueError(f"importance for node {node_id!r} must be an integer")
+        if (
+            isinstance(importance, bool)
+            or not isinstance(importance, Real)
+            or not math.isfinite(float(importance))
+        ):
+            raise ValueError(f"importance for node {node_id!r} must be a finite number")
 
     adjacency: dict[Hashable, list[Hashable]] = {node_id: [] for node_id in nodes}
     for index, edge in enumerate(edges):
@@ -49,7 +54,7 @@ def softmax_edge_probabilities(
     for source, targets in adjacency.items():
         if not targets:
             continue
-        logits = [nodes[target] / temperature for target in targets]
+        logits = [float(nodes[target]) / temperature for target in targets]
         maximum = max(logits)
         weights = [math.exp(logit - maximum) for logit in logits]
         total = math.fsum(weights)
@@ -65,7 +70,7 @@ class GraphProbabilityAgent:
 
     def __init__(
         self,
-        nodes: Mapping[Hashable, int],
+        nodes: Mapping[Hashable, float],
         edges: Iterable[Sequence[Hashable]],
         *,
         temperature: float = 1.0,

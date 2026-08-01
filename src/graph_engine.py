@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -35,9 +37,15 @@ ATTACK_RELATIONSHIPS = {
 class ContainmentGraph:
     """A typed infrastructure graph with explainable scoring."""
 
-    def __init__(self, nodes: Iterable[AssetNode], edges: Iterable[Relationship]):
+    def __init__(
+        self,
+        nodes: Iterable[AssetNode],
+        edges: Iterable[Relationship],
+        metadata: dict[str, Any] | None = None,
+    ):
         self.assets = {node.id: node for node in nodes}
         self.relationships = list(edges)
+        self.metadata = dict(metadata or {})
         # The same pair can have several meanings (for example, both a
         # database connection and an operational dependency).
         self.graph = nx.MultiDiGraph()
@@ -54,11 +62,20 @@ class ContainmentGraph:
         return cls(
             (AssetNode.from_dict(item) for item in payload["nodes"]),
             (Relationship.from_dict(item) for item in payload["edges"]),
+            metadata=payload.get("scenario"),
         )
 
     @classmethod
     def from_json(cls, path: str | Path) -> "ContainmentGraph":
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable scenario without derived graph state."""
+        return {
+            "scenario": dict(self.metadata),
+            "nodes": [asdict(node) for node in self.assets.values()],
+            "edges": [asdict(edge) for edge in self.relationships],
+        }
 
     def dependency_influence(self) -> dict[str, float]:
         """Return a 0-5 structural influence score.
@@ -177,19 +194,37 @@ class ContainmentGraph:
             for node_id in self.assets
         }
 
-    def incident_paths(self, compromised_id: str, cutoff: int = 8) -> list[list[str]]:
+    def incident_paths(
+        self,
+        compromised_id: str,
+        cutoff: int = 8,
+        max_paths: int = 100,
+    ) -> list[list[str]]:
+        """Return a bounded set of simple paths to crown jewels."""
         if compromised_id not in self.assets:
             raise KeyError(f"Unknown compromised node: {compromised_id}")
+        if cutoff < 0 or max_paths <= 0:
+            raise ValueError("cutoff and max_paths must be positive")
         graph = self.attack_graph()
         paths: list[list[str]] = []
         for target in (node.id for node in self.assets.values() if node.crown_jewel):
             if target == compromised_id:
                 paths.append([target])
                 continue
-            paths.extend(nx.all_simple_paths(graph, compromised_id, target, cutoff=cutoff))
+            remaining = max_paths - len(paths)
+            if remaining <= 0:
+                break
+            paths.extend(
+                islice(
+                    nx.all_simple_paths(graph, compromised_id, target, cutoff=cutoff),
+                    remaining,
+                )
+            )
         return sorted(paths, key=lambda path: (len(path), path))
 
     def cyber_blast_radius(self, compromised_id: str) -> dict[str, Any]:
+        if compromised_id not in self.assets:
+            raise KeyError(f"Unknown compromised node: {compromised_id}")
         graph = self.attack_graph()
         reachable = nx.descendants(graph, compromised_id)
         importance = self.importance_scores()
@@ -202,45 +237,31 @@ class ContainmentGraph:
         }
 
     def containment_actions(self, compromised_id: str, limit: int = 5) -> list[dict[str, Any]]:
-        """Rank blockable edges by dangerous-path coverage per disruption cost."""
-        paths = self.incident_paths(compromised_id)
-        if not paths:
-            return []
+        """Compatibility wrapper around the unified joint containment planner."""
+        from .containment_planner import ContainmentPlanner
 
-        edge_usage: dict[tuple[str, str], set[int]] = {}
-        for index, path in enumerate(paths):
-            for source, target in zip(path, path[1:]):
-                edge_usage.setdefault((source, target), set()).add(index)
+        planner = ContainmentPlanner(self)
+        belief = planner.infer_incident(compromised_id)
+        plan = planner.plan(
+            belief,
+            operational_weight=0.15,
+            max_actions=min(3, max(1, limit)),
+            max_candidates=max(6, limit * 2),
+            allow_node_quarantine=False,
+        )
+        rows = plan.action_rows()
+        for row in rows:
+            row["coverage_percent"] = round(plan.containment_coverage * 100, 1)
+            row["risk_reduction_percent"] = round(plan.risk_reduction_percent, 1)
+            row["score"] = round(plan.risk_reduction / max(plan.operational_impact, 1e-9), 2)
+            row["disruption_cost"] = row.pop("operational_impact")
+        return rows[:limit]
 
-        importance = self.importance_scores()
-        attack_graph = self.attack_graph()
-        actions: list[dict[str, Any]] = []
-        for (source, target), path_indexes in edge_usage.items():
-            relationship: Relationship = attack_graph[source][target]["relationship"]
-            if not relationship.blockable:
-                continue
-            protected_targets = {
-                path[-1] for index, path in enumerate(paths) if index in path_indexes
-            }
-            protected_importance = sum(importance[node_id] for node_id in protected_targets)
-            coverage = len(path_indexes) / len(paths)
-            value = (coverage * protected_importance) / relationship.disruption_cost
-            actions.append(
-                {
-                    "action": f"Block {source} -> {target}",
-                    "source": source,
-                    "target": target,
-                    "relationship": relationship.relationship,
-                    "protocol": relationship.protocol,
-                    "paths_blocked": len(path_indexes),
-                    "total_paths": len(paths),
-                    "coverage_percent": round(coverage * 100, 1),
-                    "disruption_cost": relationship.disruption_cost,
-                    "score": round(value, 2),
-                    "reason": relationship.description or "Interrupts a modeled attack path",
-                }
-            )
-        return sorted(actions, key=lambda item: (-item["score"], item["disruption_cost"]))[:limit]
+    def incident_analysis(self, detected_id: str, **options: Any) -> tuple[Any, Any]:
+        """Infer the hidden intrusion and choose a bounded optimal response."""
+        from .containment_planner import ContainmentPlanner
+
+        return ContainmentPlanner(self).analyze(detected_id, **options)
 
     def node_rows(self) -> list[dict[str, Any]]:
         importance = self.importance_scores()

@@ -1,126 +1,364 @@
 # Cybersecurity Containment Graph
 
-An incident-response MVP that maps business assets and technical dependencies, scores their importance, traces attack paths to crown jewels, and ranks low-disruption containment actions.
+Cybersecurity Containment Graph is an incident-response decision-support system for answering a difficult question:
 
-The repository also retains the team's dependency-free directed probability agent in `graph_agent/`. The two components provide the foundation for graph scoring and probabilistic propagation without overwriting either teammate's work.
+> An alert appeared at one system, but the attacker may have entered earlier and moved elsewhere. Which directed connections or systems should we isolate to reduce expected compromise damage without causing unnecessary operational disruption?
 
-## Why this is different
+The project combines asset topology, importance scoring, probabilistic attacker behavior, Bayesian intrusion inference, and impact-aware containment planning in one Python codebase. The Streamlit dashboard makes the result inspectable; it does not automatically enforce a network change.
 
-The project does **not** assume that the most important node should be shut down. It separates:
+## What the system does
 
-- **Importance:** the business and technical damage if an asset is lost or compromised.
-- **Likelihood:** vulnerability, exposure, evidence of compromise, and external reachability.
-- **Risk:** importance multiplied by likelihood.
-- **Containment value:** dangerous paths blocked per unit of operational disruption.
+Given a directed infrastructure graph and an alert location, the system:
 
-The importance rubric is inspired by Overmind's dependency and blast-radius approach, combined with business impact and security fundamentals. It is not an official Overmind scoring framework.
+1. Scores the security importance of every asset.
+2. Separates an attacker's choice of an edge from the chance that traversal succeeds.
+3. Generates bounded histories in which the attacker may have entered before the detected node or moved after the alert was generated.
+4. Uses Bayes' rule to infer entry-point, current-location, and compromise probabilities.
+5. Simulates the partially informed attacker's response after proposed cuts.
+6. Evaluates combinations of node quarantines and directed edge cuts.
+7. Selects the lowest-loss plan within a declared finite action budget.
+8. Reports expected breach reduction, operational impact, containment coverage, and the exact scope of the optimization.
 
-## Run the interactive graph
+```text
+Asset topology + alert
+          │
+          ▼
+ Importance and exploit-success model
+          │
+          ▼
+ Bounded hidden intrusion histories
+          │
+          ▼
+ Bayesian defender belief
+          │
+          ▼
+ Attacker softmax response to each candidate plan
+          │
+          ▼
+ Breach loss + operational impact
+          │
+          ▼
+ Bounded optimal containment plan
+```
 
-```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
+## Threat model
+
+- The network is a directed graph. `A → B` does not imply `B → A`.
+- The defender knows the modeled topology but does not know the attacker's entry node, entry time, current node, or complete compromised footprint.
+- The attacker observes its current node and previously visited systems, not the full network or the true value of unseen destinations.
+- A detected node is evidence, not a guaranteed entry point or current location.
+- Compromised nodes can remain footholds after the attacker moves.
+- Containment has a legitimate availability cost and always requires human approval.
+
+## Quick start
+
+Python 3.9 or newer is required.
+
+### macOS or Linux
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The default incident starts at the suspected developer workstation. Hover over nodes and edges, inspect paths to crown jewels, then compare candidate containment actions.
+### Windows PowerShell
 
-## Importance rubric
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+streamlit run app.py
+```
+
+The sample incident uses [data/sample_topology.json](data/sample_topology.json). In the dashboard, choose an alert location and adjust:
+
+- attacker temperature `τ`;
+- entry lookback;
+- maximum telemetry delay;
+- planning horizon;
+- operational-impact weight `λ`;
+- maximum containment operations.
+
+The dashboard colors nodes by inferred compromise probability, displays likely hidden histories, and marks selected quarantines and cuts.
+
+## One probability model, three different quantities
+
+The code deliberately avoids calling every edge number “the probability.” For a directed edge `u → v`:
+
+### 1. Attacker choice probability
+
+The attacker selects among currently available actions using an entropy-regularized softmax:
+
+```text
+                       exp(Q_A(b, h, u→v) / τ)
+P(choose u→v | h) = ─────────────────────────────
+                     Σ exp(Q_A(b, h, u→w) / τ)
+```
+
+`Q_A` is an attacker-visible expected value based on its belief `b` and history `h`. It is not automatically the true target importance. In the current opaque-destination model, indistinguishable unvisited targets receive the same expected value and therefore equal initial choice probability.
+
+The softmax follows from maximizing expected action value plus an entropy term:
+
+```text
+max  Σ π(a)Q(a) + τH(π)
+ π
+```
+
+The first-order condition gives `π(a) ∝ exp(Q(a)/τ)`.
+
+### 2. Exploit-success probability
+
+`Relationship.attack_probability` in the JSON is retained for compatibility but semantically represents:
+
+```text
+P(success | edge attempted)
+```
+
+It is an independent topology estimate and does not need to sum to one across outgoing edges. In code it is also exposed as `Relationship.success_probability`.
+
+### 3. Effective transition probability
+
+```text
+P(move u→v) = P(choose u→v) × P(success | attempt)
+```
+
+The remaining probability mass represents a failed attempt. Proposed cuts are removed before softmax, so the attacker adapts and re-normalizes its available choices.
+
+## Asset importance and system impact
+
+Security value and containment impact are not interchangeable.
+
+The defender-side importance score uses:
 
 | Factor | Weight | Scale |
 |---|---:|---:|
-| Business criticality | 30% | Human-entered 0–5 |
-| Data sensitivity | 20% | Human-entered 0–5 |
-| Availability requirement | 15% | Human-entered 0–5 |
-| Dependency influence | 15% | Calculated from PageRank and betweenness |
-| Irreplaceability/recovery difficulty | 10% | Human-entered 0–5 |
-| Privilege/trust level | 10% | Human-entered 0–5 |
+| Business criticality | 30% | 0–5 |
+| Data sensitivity | 20% | 0–5 |
+| Availability requirement | 15% | 0–5 |
+| Dependency influence | 15% | Calculated |
+| Irreplaceability | 10% | 0–5 |
+| Privilege level | 10% | 0–5 |
 
-The weighted score is normalized to 0–100. Keeping importance separate from likelihood avoids the dangerous conclusion that a critical identity provider or primary database should automatically be disconnected.
+The result is normalized to `0–100` and represents damage if the asset is compromised.
 
-## What can be a graph node?
+Operational containment uses separate costs:
 
-- User devices, servers, routers, gateways, and OT/IoT devices
-- Applications, APIs, containers, VMs, and Kubernetes resources
-- Users, service accounts, roles, tokens, and identity providers
-- Databases, object stores, queues, backups, and sensitive datasets
-- AWS, Azure, GCP, SaaS, on-prem, and edge resources
-- Security controls such as EDR, firewalls, SIEM, DNS, and monitoring
+- `quarantine_cost`: impact of isolating a node, `0–5`;
+- `disruption_cost`: impact of cutting a relationship;
+- if `quarantine_cost` is absent, the MVP transparently uses `0.7 × availability_requirement + 0.3 × business_criticality` as a proxy.
 
-Relationships are typed and directed: `can_connect_to`, `authenticates_to`, `administers`, `trusts`, `controls`, `depends_on`, `replicates_to`, `supplies_code_to`, and more. Every attack-capable edge can carry propagation probability, protocol, blockability, and disruption cost.
+Keeping these values separate allows a system to be security-sensitive, operationally essential, both, or neither.
 
-## Sponsor-aligned architecture
+## Uncertain entry and delayed detection
 
-- **Overmind:** import real cloud/Kubernetes resources and dependency relationships; use blast-radius ideas to enrich structural importance.
-- **Ossprey Security:** turn malicious or suspicious open-source packages into supply-chain signals on repositories, CI runners, images, and deployed services.
-- **Supabase:** persist asset and relationship tables, incident snapshots, and analyst decisions. A starter schema is in `supabase/schema.sql`.
-- **Modal:** run large path searches, Monte Carlo propagation simulations, or batch risk recomputation as scalable Python jobs.
-
-The initial MVP stays local and deterministic so it can be demonstrated without sponsor credentials. Integrations can replace or enrich the sample JSON without changing the core engine.
-
-## Directed probability agent
-
-`graph_agent` converts integer node importance scores into probabilities on a directed graph. For each node `u`, it applies softmax independently across the importance scores of the nodes reached by `u`'s outgoing edges:
+The hidden intrusion state is:
 
 ```text
-P(u → v) = exp(importance[v] / temperature)
-           ───────────────────────────────────────
-           Σ exp(importance[w] / temperature), for every u → w
+X_t = (entry node, entry time, current node, compromised set)
 ```
 
-Edges remain directional. Sink and isolated nodes have no outgoing probabilities. Run it with:
+For an alert observed at node `D`, the first-alert posterior is:
+
+```text
+P(E=e, T₀=τ, V_t=v, C_t=C | alert at D)
+  ∝ P(alert at D | v, C)
+    × P(v, C | e, τ, attacker policy)
+    × P(e, τ)
+```
+
+The dashboard convenience model generates bounded simple histories leading into `D` and optional suffixes after `D` to model delayed telemetry. This means:
+
+```text
+entry node ≠ detected node ≠ current node
+```
+
+is allowed. Posterior outputs include:
+
+```text
+P(node was entry)
+P(attacker is currently at node)
+P(node is already compromised)
+```
+
+The complete Bayes derivation, recursive belief update, entropy-softmax proof, and Stackelberg derivation are documented beside executable reference functions in [graph_agent/containment_game.py](graph_agent/containment_game.py).
+
+## Containment objective
+
+For a candidate static containment action `d`, the planner estimates future first-compromise loss over a finite horizon. A node earns attacker value only on its first compromise, so cycles cannot manufacture repeated reward.
+
+Per-step system impact is modeled as:
+
+```text
+C_sys(d) = Σ node quarantine costs + Σ directed edge-cut costs
+```
+
+The normalized defender objective is:
+
+```text
+         expected compromise loss under d
+J_D(d) = ──────────────────────────────────
+                  total asset value
+
+                         system impact of d
+         + λ × ─────────────────────────────────────
+                 maximum modeled containment impact
+```
+
+The attacker re-computes its softmax response for every candidate defender action. The planner enumerates all feasible combinations up to the configured action limit and chooses:
+
+```text
+d* = argmin J_D(d)
+      d
+```
+
+This is a finite-horizon quantal-response Stackelberg approximation. It is exact among the candidate operations and action count shown in the UI; it is not a claim of a global infinite-horizon equilibrium.
+
+The plan also reports strict-containment coverage across posterior scenarios. Strict containment means the modeled current attacker cannot reach any node outside its already-compromised footprint after the action. A risk-balanced plan can intentionally have lower coverage when the operational cost of stricter containment is too high.
+
+## Python API
+
+```python
+from src import ContainmentGraph, ContainmentPlanner
+
+graph = ContainmentGraph.from_json("data/sample_topology.json")
+planner = ContainmentPlanner(graph)
+
+belief = planner.infer_incident(
+    "source-control",
+    max_history=4,
+    max_detection_delay=1,
+)
+
+plan = planner.plan(
+    belief,
+    horizon=4,
+    temperature=0.25,
+    operational_weight=0.5,
+    max_actions=3,
+)
+
+print(belief.entry_probability)
+print(belief.location_probability)
+print(plan.action_rows())
+print(plan.risk_reduction_percent)
+print(plan.optimality_scope)
+```
+
+The original JSON-to-softmax CLI remains available as the shared full-information probability primitive:
 
 ```bash
 python -m graph_agent graph.json -o probability-graph.json
 ```
 
-Example input:
+## Topology data
+
+Nodes contain business and technical properties:
 
 ```json
 {
-  "nodes": {"A": 2, "B": 5, "C": 3},
-  "edges": [["A", "B"], ["A", "C"], ["C", "A"]
+  "id": "source-control",
+  "name": "Source Control",
+  "kind": "saas",
+  "business_function": "Software delivery",
+  "business_criticality": 4,
+  "data_sensitivity": 4,
+  "availability_requirement": 4,
+  "irreplaceability": 4,
+  "privilege_level": 4,
+  "vulnerability_score": 2.4,
+  "exposure": 4,
+  "quarantine_cost": 4,
+  "crown_jewel": false
 }
 ```
 
-Use `--temperature 2` to flatten the transition distribution or a value below `1` to favor higher-importance targets more strongly.
+Directed relationships contain attack and operational properties:
 
-## Project layout
-
-```text
-app.py                         Streamlit graph and incident UI
-data/sample_topology.json      Cross-cloud example topology
-src/models.py                  Validated asset and relationship models
-src/graph_engine.py            Scoring, attack paths, blast radius, actions
-graph_agent/                   Teammate's softmax probability engine and CLI
-supabase/schema.sql            Optional persistence schema
-tests/                         Tests for both engines
+```json
+{
+  "source": "source-control",
+  "target": "ci-runner",
+  "relationship": "triggers",
+  "attack_probability": 0.67,
+  "blockable": true,
+  "disruption_cost": 2,
+  "protocol": "Webhook"
+}
 ```
 
-## Containment game model
+Only relationships in the attack-capable allowlist participate in traversal. Operational dependencies can remain in the visual graph with a success probability of zero.
 
-[`graph_agent/containment_game.py`](graph_agent/containment_game.py) documents
-the partially observable Stackelberg formulation for containment when the
-detected node may not be the attacker's original entry point. It includes
-executable reference functions for first-alert posterior inference, sequential
-Bayesian belief updates, defender marginals, attacker mixed strategies, system
-impact, and discounted attacker/defender payoffs.
+## Project structure
+
+```text
+app.py                              Unified Streamlit dashboard
+data/sample_topology.json           Cross-cloud demonstration topology
+src/models.py                       Assets and relationship validation
+src/graph_engine.py                 Topology, scoring, paths, and blast radius
+src/containment_planner.py          Belief adapter and bounded optimizer
+graph_agent/core.py                 Shared directed softmax primitive
+graph_agent/containment_game.py     Formula derivations and game primitives
+graph_agent/cli.py                  JSON probability CLI
+supabase/schema.sql                 Tenant-scoped optional persistence
+tests/                              Unit, integration, and dashboard tests
+```
+
+`src` and `graph_agent` are installed together by `pyproject.toml`; they are two layers of the same system, not competing implementations.
 
 ## Tests
 
+Install test and dashboard dependencies, then run the complete suite:
+
 ```bash
-pip install -r requirements-dev.txt
-pytest -q
-python -m unittest discover -s tests -v
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
 ```
 
-## Next competition milestones
+Tests cover:
 
-1. Add CSV/JSON import and an analyst form for nodes and connections.
-2. Feed calculated importance into `graph_agent` to estimate candidate transition probabilities.
-3. Import Overmind infrastructure snapshots or source output.
-4. Ingest Ossprey supply-chain findings as likelihood evidence.
-5. Persist incident snapshots and feedback in Supabase.
-6. Run probabilistic blast-radius simulations on Modal.
-7. Add operational dependency constraints so essential services, quorum, logging, and forensic access remain available.
+- directed softmax normalization and numerical stability;
+- separation of choice, success, and transition probabilities;
+- re-normalization after a cut;
+- hidden entry before the alert location;
+- delayed current location after the alert;
+- compromise, location, and entry marginals;
+- system and switching impact;
+- finite-horizon joint containment planning;
+- operational weight changing the selected action;
+- graph validation and dashboard startup.
+
+GitHub Actions runs the suite on Python 3.9 and 3.12.
+
+## Optional Supabase persistence
+
+[supabase/schema.sql](supabase/schema.sql) stores:
+
+- workspaces and memberships;
+- assets and relationships;
+- incidents and observations;
+- Bayesian belief snapshots;
+- containment plans, actions, and analyst approval.
+
+The schema stores security importance separately from node quarantine cost and stores exploit success separately from model-produced attacker choice. Row-level security is enabled on every table with starter workspace-membership policies. Review those policies and role permissions for the deployment before exposing the database to clients.
+
+## Current limits
+
+- The sample priors, sensor likelihoods, costs, and success probabilities are demonstration estimates, not calibrated production values.
+- Hidden histories are bounded and represent a single traversal footprint; branching attacker control is future work.
+- The optimizer commits to a static action set for a finite horizon rather than solving every adaptive policy.
+- The attack graph currently chooses one attack relationship for a repeated source/target pair.
+- Candidate counts are capped to keep dashboard interaction responsive.
+- Suggested actions must be reviewed by a human and translated into real controls through an authorized response process.
+
+## Roadmap
+
+1. Calibrate entry priors and detection likelihoods from real incident telemetry.
+2. Preserve and simulate parallel attack channels with stable relationship IDs.
+3. Import cloud and Kubernetes topology snapshots.
+4. Ingest software-supply-chain findings as observation evidence.
+5. Add sequential alerts and recursive belief updates to the dashboard.
+6. Persist and replay analyst decisions through Supabase.
+7. Compare bounded enumeration with minimum-cut and larger-scale optimization backends.
+8. Add service-level dependency constraints, quorum, monitoring, and forensic-access requirements.
