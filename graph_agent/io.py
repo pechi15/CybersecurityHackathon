@@ -7,7 +7,7 @@ from typing import Any, Mapping
 from .core import GraphProbabilityAgent
 
 
-def _parse_nodes(raw_nodes: Any) -> dict[str, int]:
+def _parse_nodes(raw_nodes: Any) -> dict[str, float]:
     if isinstance(raw_nodes, dict):
         nodes = raw_nodes
     elif isinstance(raw_nodes, list):

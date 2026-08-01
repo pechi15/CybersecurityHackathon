@@ -16,19 +16,24 @@ def _iso(value: Any) -> str:
 class SupabaseTriageStore:
     """Persist case state without uploading raw evidence or credentials."""
 
-    def __init__(self, client: Any):
+    def __init__(self, client: Any, workspace_id: str):
+        if not str(workspace_id).strip():
+            raise ValueError("workspace_id is required")
         self.client = client
+        self.workspace_id = str(workspace_id)
 
     def save_case(self, incident: IncidentCase) -> dict[str, int | str]:
         scenario_id = str(incident.graph.metadata.get("id", "")).strip()
         if not scenario_id:
             raise ValueError("incident graph requires a scenario id")
-        self.client.table("incidents").upsert(
+        self.client.table("triage_cases").upsert(
             {
+                "workspace_id": self.workspace_id,
                 "id": incident.id,
                 "scenario_id": scenario_id,
                 "phase": incident.phase.value,
-                "compromised_node": incident.compromised_node,
+                "detected_node": incident.compromised_node,
+                "initial_alert_entities": [incident.compromised_node],
                 "evidence_preserved": incident.evidence_preserved,
                 "containment_verified": incident.containment_verified,
                 "evidence_checkpoint_uri": incident.evidence_checkpoint_uri,
@@ -41,45 +46,48 @@ class SupabaseTriageStore:
                     else None
                 ),
             },
-            on_conflict="id",
+            on_conflict="workspace_id,id",
         ).execute()
 
-        observation_rows = [self._observation_row(item) for item in incident.observations]
+        observation_rows = [
+            self._observation_row(item, self.workspace_id)
+            for item in incident.observations
+        ]
         if observation_rows:
-            self.client.table("observations").upsert(
+            self.client.table("triage_observations").upsert(
                 observation_rows,
-                on_conflict="incident_id,id",
+                on_conflict="workspace_id,incident_id,id",
             ).execute()
 
         knowledge_rows = self._knowledge_rows(incident)
         if knowledge_rows:
-            self.client.table("knowledge_items").upsert(
+            self.client.table("triage_knowledge_items").upsert(
                 knowledge_rows,
-                on_conflict="incident_id,id",
+                on_conflict="workspace_id,incident_id,id",
             ).execute()
 
         proposal_rows = [self._proposal_row(item) for item in incident.proposals.values()]
         if proposal_rows:
-            self.client.table("action_proposals").upsert(
+            self.client.table("triage_action_proposals").upsert(
                 proposal_rows,
-                on_conflict="incident_id,id",
+                on_conflict="workspace_id,incident_id,id",
             ).execute()
 
         if incident.latest_assessment is not None:
             snapshot = self._belief_snapshot_row(incident)
-            self.client.table("belief_snapshots").upsert(
+            self.client.table("triage_belief_snapshots").upsert(
                 snapshot,
-                on_conflict="incident_id,id",
+                on_conflict="workspace_id,incident_id,id",
             ).execute()
 
         event_rows = [
-            self._action_event_row(incident.id, index, event)
+            self._action_event_row(self.workspace_id, incident.id, index, event)
             for index, event in enumerate(incident.action_events)
         ]
         if event_rows:
-            self.client.table("action_events").upsert(
+            self.client.table("triage_action_events").upsert(
                 event_rows,
-                on_conflict="incident_id,event_index",
+                on_conflict="workspace_id,incident_id,event_index",
                 ignore_duplicates=True,
             ).execute()
         return {
@@ -91,8 +99,9 @@ class SupabaseTriageStore:
         }
 
     @staticmethod
-    def _observation_row(observation: Any) -> dict[str, Any]:
+    def _observation_row(observation: Any, workspace_id: str) -> dict[str, Any]:
         return {
+            "workspace_id": workspace_id,
             "incident_id": observation.incident_id,
             "id": observation.id,
             "observed_at": _iso(observation.observed_at),
@@ -106,14 +115,14 @@ class SupabaseTriageStore:
             "metadata": observation.metadata,
         }
 
-    @staticmethod
-    def _knowledge_rows(incident: IncidentCase) -> list[dict[str, Any]]:
+    def _knowledge_rows(self, incident: IncidentCase) -> list[dict[str, Any]]:
         beliefs = {
             item.item_id: item
             for item in (incident.latest_assessment.beliefs if incident.latest_assessment else ())
         }
         return [
             {
+                "workspace_id": self.workspace_id,
                 "incident_id": incident.id,
                 "id": item.id,
                 "kind": item.kind.value,
@@ -130,9 +139,9 @@ class SupabaseTriageStore:
             for item in incident.knowledge_items
         ]
 
-    @staticmethod
-    def _proposal_row(proposal: Any) -> dict[str, Any]:
+    def _proposal_row(self, proposal: Any) -> dict[str, Any]:
         return {
+            "workspace_id": self.workspace_id,
             "incident_id": proposal.incident_id,
             "id": proposal.id,
             "action_type": proposal.action_type,
@@ -156,8 +165,7 @@ class SupabaseTriageStore:
             "approved_by": proposal.approved_by,
         }
 
-    @staticmethod
-    def _belief_snapshot_row(incident: IncidentCase) -> dict[str, Any]:
+    def _belief_snapshot_row(self, incident: IncidentCase) -> dict[str, Any]:
         assessment = incident.latest_assessment
         assert assessment is not None
         payload = [
@@ -171,6 +179,7 @@ class SupabaseTriageStore:
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         snapshot_id = hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
         return {
+            "workspace_id": self.workspace_id,
             "incident_id": incident.id,
             "id": snapshot_id,
             "phase": incident.phase.value,
@@ -181,6 +190,7 @@ class SupabaseTriageStore:
 
     @staticmethod
     def _action_event_row(
+        workspace_id: str,
         incident_id: str,
         event_index: int,
         event: dict[str, Any],
@@ -189,6 +199,7 @@ class SupabaseTriageStore:
         event_type = str(details.pop("event_type"))
         occurred_at = str(details.pop("occurred_at"))
         return {
+            "workspace_id": workspace_id,
             "incident_id": incident_id,
             "event_index": event_index,
             "event_type": event_type,

@@ -857,7 +857,11 @@ class TriageAgent:
                     assessment,
                     action_type="microsegment_edge",
                     target=f"{action['source']}->{target}",
-                    explanation=str(action["reason"]),
+                    explanation=str(
+                        action.get("reason")
+                        or action.get("description")
+                        or action["action"]
+                    ),
                     evidence_ids=tuple(item.id for item in incident.observations if set(item.entity_ids) & {action["source"], target}),
                     reduction=reduction,
                     information_gain=0.01,

@@ -81,17 +81,29 @@ def test_supabase_store_writes_only_redacted_control_plane_rows() -> None:
         ROOT / "data" / "scenarios" / "supply_chain_compromise.json"
     )
     client = RecordingClient()
-    result = SupabaseTriageStore(client).save_case(incident)
+    result = SupabaseTriageStore(
+        client,
+        "00000000-0000-0000-0000-000000000001",
+    ).save_case(incident)
     assert result["observations"] == 3
     tables = {table for table, _payload, _kwargs in client.calls}
     assert {
-        "incidents",
-        "observations",
-        "knowledge_items",
-        "belief_snapshots",
-        "action_proposals",
-        "action_events",
+        "triage_cases",
+        "triage_observations",
+        "triage_knowledge_items",
+        "triage_belief_snapshots",
+        "triage_action_proposals",
+        "triage_action_events",
     } <= tables
+    assert all(
+        payload.get("workspace_id") == "00000000-0000-0000-0000-000000000001"
+        if isinstance(payload, dict)
+        else all(
+            row["workspace_id"] == "00000000-0000-0000-0000-000000000001"
+            for row in payload
+        )
+        for _table, payload, _kwargs in client.calls
+    )
     serialized = repr(client.calls).lower()
     assert "access_token" not in serialized
     assert "password" not in serialized
@@ -151,14 +163,14 @@ def test_vendor_source_requires_hash_instead_of_storing_raw_event() -> None:
 def test_supabase_schema_contains_rls_queue_and_append_only_audit() -> None:
     schema = (ROOT / "supabase" / "schema.sql").read_text(encoding="utf-8").lower()
     for table in (
-        "incidents",
-        "observations",
-        "knowledge_items",
-        "belief_snapshots",
-        "action_proposals",
-        "action_events",
+        "triage_cases",
+        "triage_observations",
+        "triage_knowledge_items",
+        "triage_belief_snapshots",
+        "triage_action_proposals",
+        "triage_action_events",
     ):
         assert f"create table if not exists public.{table}" in schema
         assert f"alter table public.{table} enable row level security" in schema
-    assert "action_events is append-only" in schema
+    assert "triage_action_events is append-only" in schema
     assert "pgmq.create('triage_jobs')" in schema
