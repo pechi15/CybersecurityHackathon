@@ -70,6 +70,20 @@ def test_every_bundled_dataset_runs_the_integrated_planner() -> None:
         assert 0 <= plan.containment_coverage <= 1
 
 
+def test_flagship_dataset_exercises_a_complex_enterprise_topology() -> None:
+    graph = ContainmentGraph.from_json(ROOT / "data" / "sample_topology.json")
+
+    assert graph.metadata["showcase"] is True
+    assert graph.metadata["name"] == "Flagship enterprise compromise"
+    assert graph.metadata["default_compromised"] == "ci-orchestrator"
+    assert len(graph.assets) >= 35
+    assert len(graph.relationships) >= 70
+    assert sum(node.crown_jewel for node in graph.assets.values()) >= 6
+    assert len({node.kind for node in graph.assets.values()}) >= 12
+    assert len({node.provider for node in graph.assets.values()}) >= 12
+    assert len(graph.incident_paths("ci-orchestrator", max_paths=20)) >= 12
+
+
 @pytest.mark.parametrize(
     ("duplicate_id", "duplicate_name", "message"),
     [

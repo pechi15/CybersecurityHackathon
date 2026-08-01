@@ -19,12 +19,14 @@ def test_dashboard_switches_every_bundled_scenario() -> None:
     from streamlit.testing.v1 import AppTest
 
     expected_defaults = {
-        "Cross-cloud developer compromise": "dev-workstation",
+        "Flagship enterprise compromise": "ci-orchestrator",
         "Cloud privilege escalation": "contractor-account",
         "Branch-office ransomware": "finance-laptop",
         "Malicious open-source dependency": "oss-package",
     }
     app = AppTest.from_file(str(ROOT / "app.py")).run(timeout=30)
+
+    assert app.selectbox(key="local_dataset").value == "Flagship enterprise compromise"
 
     for dataset_name, expected_detected in expected_defaults.items():
         app.selectbox(key="local_dataset").select(dataset_name)
@@ -68,6 +70,12 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
         "D1 · Block" in markdown.value or "D1 · Quarantine" in markdown.value
         for markdown in app.markdown
     )
+    decision_graph_html = app.get("iframe")[0].proto.srcdoc
+    assert "D1 \\u00b7" in decision_graph_html or "D1 ·" in decision_graph_html
+    assert "Residual route likelihood" in decision_graph_html
+    assert "PROTECTED" in decision_graph_html
+    assert "containment-boundary-overlay" in decision_graph_html
+    assert "CONTAINED SEGMENT" in decision_graph_html
     documentation_sections = {
         "1. Directed graph, importance, and attacker movement",
         "2. Uncertain entry and delayed detection",
@@ -77,6 +85,18 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
     assert documentation_sections.issubset(
         {expander.label for expander in app.expander}
     )
+
+    containment_boundary = app.toggle(key="show_containment_boundary")
+    assert containment_boundary.value is True
+    containment_boundary.set_value(False)
+    app = app.run(timeout=30)
+    assert not app.exception
+    assert "containment-boundary-overlay" not in app.get("iframe")[0].proto.srcdoc
+
+    app.toggle(key="show_containment_boundary").set_value(True)
+    app = app.run(timeout=30)
+    assert not app.exception
+    assert "containment-boundary-overlay" in app.get("iframe")[0].proto.srcdoc
 
     network_view = app.radio(key="network_view")
     assert network_view.value == "Model decision"
@@ -102,6 +122,10 @@ def test_dashboard_exposes_guided_response_workflow() -> None:
     }
     assert contained_counts["Assets shown"] < full_counts["Assets shown"]
     assert contained_counts["Relationships shown"] < full_counts["Relationships shown"]
+    assert any(
+        metric.label == "Contained assets" and int(metric.value) > 0
+        for metric in app.metric
+    )
 
     app.radio(key="network_view").set_value("Still operational")
     app = app.run(timeout=30)
