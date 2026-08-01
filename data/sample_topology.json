@@ -1,4 +1,12 @@
 {
+  "scenario": {
+    "id": "cross_cloud_dev_compromise",
+    "name": "Cross-cloud developer compromise",
+    "description": "A suspected developer workstation can reach source control, CI, Kubernetes, and customer data.",
+    "default_compromised": "dev-workstation",
+    "expected_min_paths": 2,
+    "attack_theme": "credential and CI/CD compromise"
+  },
   "nodes": [
     {"id":"internet","name":"Public Internet","kind":"external","business_function":"External access","business_criticality":0,"data_sensitivity":0,"availability_requirement":0,"irreplaceability":0,"privilege_level":0,"exposure":5,"provider":"external"},
     {"id":"employee-laptop","name":"Sales Laptop","kind":"device","business_function":"Sales","business_criticality":2,"data_sensitivity":2,"availability_requirement":2,"irreplaceability":1,"privilege_level":1,"vulnerability_score":6.4,"exposure":3,"provider":"on-prem"},

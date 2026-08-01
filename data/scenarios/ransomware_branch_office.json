@@ -1,0 +1,35 @@
+{
+  "scenario": {
+    "id": "ransomware_branch_office",
+    "name": "Branch-office ransomware",
+    "description": "A finance laptop can encrypt shared files and propagate toward ERP and backup infrastructure.",
+    "default_compromised": "finance-laptop",
+    "expected_min_paths": 3,
+    "attack_theme": "ransomware"
+  },
+  "nodes": [
+    {"id":"internet","name":"Public Internet","kind":"external","business_function":"External access","business_criticality":0,"data_sensitivity":0,"availability_requirement":0,"irreplaceability":0,"privilege_level":0,"exposure":5,"provider":"external"},
+    {"id":"finance-laptop","name":"Finance Laptop","kind":"device","business_function":"Finance operations","business_criticality":4,"data_sensitivity":4,"availability_requirement":3,"irreplaceability":2,"privilege_level":2,"vulnerability_score":9.1,"exposure":4,"compromise_confidence":0.94,"status":"confirmed","provider":"on-prem"},
+    {"id":"vpn-gateway","name":"Branch VPN Gateway","kind":"network","business_function":"Remote connectivity","business_criticality":4,"data_sensitivity":2,"availability_requirement":5,"irreplaceability":3,"privilege_level":4,"vulnerability_score":6.7,"exposure":5,"provider":"Azure"},
+    {"id":"identity-provider","name":"Corporate Identity Provider","kind":"identity_service","business_function":"Authentication","business_criticality":5,"data_sensitivity":4,"availability_requirement":5,"irreplaceability":5,"privilege_level":5,"vulnerability_score":3.2,"exposure":4,"provider":"SaaS"},
+    {"id":"finance-share","name":"Finance File Share","kind":"storage","business_function":"Financial documents","business_criticality":5,"data_sensitivity":5,"availability_requirement":4,"irreplaceability":4,"privilege_level":3,"vulnerability_score":7.6,"exposure":2,"crown_jewel":true,"provider":"on-prem"},
+    {"id":"erp-service","name":"ERP Application","kind":"service","business_function":"Finance and procurement","business_criticality":5,"data_sensitivity":4,"availability_requirement":5,"irreplaceability":4,"privilege_level":3,"vulnerability_score":6.1,"exposure":2,"provider":"Azure"},
+    {"id":"erp-db","name":"ERP Database","kind":"database","business_function":"Financial records","business_criticality":5,"data_sensitivity":5,"availability_requirement":5,"irreplaceability":5,"privilege_level":4,"vulnerability_score":4.4,"exposure":1,"crown_jewel":true,"provider":"Azure"},
+    {"id":"backup-controller","name":"Backup Controller","kind":"service","business_function":"Disaster recovery","business_criticality":5,"data_sensitivity":5,"availability_requirement":4,"irreplaceability":5,"privilege_level":5,"vulnerability_score":7.9,"exposure":1,"provider":"on-prem"},
+    {"id":"immutable-backup","name":"Immutable Backup Vault","kind":"storage","business_function":"Disaster recovery","business_criticality":5,"data_sensitivity":5,"availability_requirement":4,"irreplaceability":5,"privilege_level":4,"vulnerability_score":2.2,"exposure":1,"crown_jewel":true,"provider":"AWS"},
+    {"id":"edr-console","name":"EDR Console","kind":"security_control","business_function":"Incident response","business_criticality":4,"data_sensitivity":3,"availability_requirement":5,"irreplaceability":4,"privilege_level":4,"vulnerability_score":2.8,"exposure":1,"provider":"SaaS"}
+  ],
+  "edges": [
+    {"source":"internet","target":"vpn-gateway","relationship":"can_connect_to","attack_probability":0.30,"blockable":true,"disruption_cost":5,"protocol":"HTTPS","description":"Public remote-access surface"},
+    {"source":"finance-laptop","target":"vpn-gateway","relationship":"authenticates_to","attack_probability":0.72,"blockable":true,"disruption_cost":1,"protocol":"TLS","description":"Revoke the compromised user's VPN session"},
+    {"source":"vpn-gateway","target":"identity-provider","relationship":"trusts","attack_probability":0.24,"blockable":false,"disruption_cost":5,"protocol":"OIDC","description":"Core identity trust"},
+    {"source":"finance-laptop","target":"finance-share","relationship":"can_connect_to","attack_probability":0.91,"blockable":true,"disruption_cost":1,"protocol":"SMB","description":"Block SMB from the affected endpoint"},
+    {"source":"finance-laptop","target":"erp-service","relationship":"authenticates_to","attack_probability":0.66,"blockable":true,"disruption_cost":2,"protocol":"HTTPS","description":"Revoke the finance application session"},
+    {"source":"finance-share","target":"erp-service","relationship":"trusts","attack_probability":0.44,"blockable":true,"disruption_cost":2,"protocol":"Kerberos","description":"Remove the file-server service trust"},
+    {"source":"erp-service","target":"erp-db","relationship":"can_connect_to","attack_probability":0.61,"blockable":true,"disruption_cost":4,"protocol":"TDS","description":"Rotate and restrict the ERP database identity"},
+    {"source":"finance-share","target":"backup-controller","relationship":"replicates_to","attack_probability":0.76,"blockable":true,"disruption_cost":2,"protocol":"Backup agent","description":"Pause backup ingestion from the infected share"},
+    {"source":"backup-controller","target":"immutable-backup","relationship":"replicates_to","attack_probability":0.18,"blockable":true,"disruption_cost":3,"protocol":"HTTPS","description":"Lock the immutable vault and rotate backup credentials"},
+    {"source":"erp-service","target":"erp-db","relationship":"depends_on","attack_probability":0,"blockable":false,"disruption_cost":5,"protocol":"logical","description":"ERP availability dependency"},
+    {"source":"finance-share","target":"edr-console","relationship":"reports_to","attack_probability":0,"blockable":false,"disruption_cost":5,"protocol":"HTTPS","description":"Preserve forensic telemetry"}
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "scenario": {
+    "id": "supply_chain_compromise",
+    "name": "Malicious open-source dependency",
+    "description": "A malicious package reaches source control, CI, the container registry, production, and secrets.",
+    "default_compromised": "oss-package",
+    "expected_min_paths": 2,
+    "attack_theme": "software supply chain"
+  },
+  "nodes": [
+    {"id":"package-registry","name":"Public Package Registry","kind":"external","business_function":"Dependency distribution","business_criticality":0,"data_sensitivity":0,"availability_requirement":0,"irreplaceability":0,"privilege_level":0,"exposure":5,"provider":"external"},
+    {"id":"oss-package","name":"Compromised OSS Package","kind":"software_package","business_function":"Application dependency","business_criticality":2,"data_sensitivity":1,"availability_requirement":2,"irreplaceability":1,"privilege_level":3,"vulnerability_score":9.8,"exposure":5,"compromise_confidence":0.99,"status":"confirmed","provider":"open-source"},
+    {"id":"developer","name":"Developer Workstation","kind":"device","business_function":"Engineering","business_criticality":3,"data_sensitivity":3,"availability_requirement":3,"irreplaceability":2,"privilege_level":3,"vulnerability_score":6.8,"exposure":3,"provider":"on-prem"},
+    {"id":"source-repo","name":"Application Repository","kind":"saas","business_function":"Software delivery","business_criticality":4,"data_sensitivity":4,"availability_requirement":4,"irreplaceability":4,"privilege_level":4,"vulnerability_score":3.2,"exposure":4,"provider":"GitHub"},
+    {"id":"ci-runner","name":"Build Runner","kind":"compute","business_function":"Software delivery","business_criticality":4,"data_sensitivity":3,"availability_requirement":3,"irreplaceability":2,"privilege_level":5,"vulnerability_score":7.4,"exposure":2,"provider":"Modal"},
+    {"id":"image-registry","name":"Container Registry","kind":"storage","business_function":"Artifact distribution","business_criticality":4,"data_sensitivity":3,"availability_requirement":4,"irreplaceability":3,"privilege_level":4,"vulnerability_score":4.8,"exposure":2,"provider":"GCP"},
+    {"id":"prod-cluster","name":"Production Kubernetes","kind":"orchestrator","business_function":"Application platform","business_criticality":5,"data_sensitivity":3,"availability_requirement":5,"irreplaceability":4,"privilege_level":5,"vulnerability_score":5.5,"exposure":2,"provider":"GCP"},
+    {"id":"customer-api","name":"Customer API","kind":"service","business_function":"Customer operations","business_criticality":5,"data_sensitivity":4,"availability_requirement":5,"irreplaceability":3,"privilege_level":3,"vulnerability_score":6.2,"exposure":4,"provider":"GCP"},
+    {"id":"customer-db","name":"Customer Database","kind":"database","business_function":"Customer records","business_criticality":5,"data_sensitivity":5,"availability_requirement":5,"irreplaceability":5,"privilege_level":4,"vulnerability_score":3.9,"exposure":1,"crown_jewel":true,"provider":"Supabase"},
+    {"id":"secrets-vault","name":"Production Secrets Vault","kind":"security_control","business_function":"Credential management","business_criticality":5,"data_sensitivity":5,"availability_requirement":5,"irreplaceability":5,"privilege_level":5,"vulnerability_score":2.7,"exposure":1,"crown_jewel":true,"provider":"GCP"}
+  ],
+  "edges": [
+    {"source":"package-registry","target":"oss-package","relationship":"supplies_code_to","attack_probability":0.96,"blockable":false,"disruption_cost":5,"protocol":"HTTPS","description":"Public package publication"},
+    {"source":"oss-package","target":"developer","relationship":"supplies_code_to","attack_probability":0.81,"blockable":true,"disruption_cost":1,"protocol":"Package manager","description":"Block and remove the malicious package"},
+    {"source":"oss-package","target":"source-repo","relationship":"supplies_code_to","attack_probability":0.88,"blockable":true,"disruption_cost":1,"protocol":"Git","description":"Remove the dependency and lock affected branches"},
+    {"source":"developer","target":"source-repo","relationship":"authenticates_to","attack_probability":0.54,"blockable":true,"disruption_cost":1,"protocol":"SSH","description":"Revoke developer repository tokens"},
+    {"source":"source-repo","target":"ci-runner","relationship":"triggers","attack_probability":0.84,"blockable":true,"disruption_cost":2,"protocol":"Webhook","description":"Pause builds for affected commits"},
+    {"source":"ci-runner","target":"image-registry","relationship":"supplies_code_to","attack_probability":0.87,"blockable":true,"disruption_cost":2,"protocol":"OCI","description":"Revoke the runner's registry push token"},
+    {"source":"image-registry","target":"prod-cluster","relationship":"supplies_code_to","attack_probability":0.79,"blockable":true,"disruption_cost":3,"protocol":"OCI","description":"Block deployment of untrusted image digests"},
+    {"source":"prod-cluster","target":"customer-api","relationship":"controls","attack_probability":0.81,"blockable":true,"disruption_cost":4,"protocol":"Kubernetes API","description":"Quarantine the affected namespace"},
+    {"source":"customer-api","target":"customer-db","relationship":"can_connect_to","attack_probability":0.68,"blockable":true,"disruption_cost":4,"protocol":"PostgreSQL","description":"Rotate and restrict the API database role"},
+    {"source":"prod-cluster","target":"secrets-vault","relationship":"authenticates_to","attack_probability":0.71,"blockable":true,"disruption_cost":3,"protocol":"Workload identity","description":"Revoke the compromised workload identity"},
+    {"source":"customer-api","target":"customer-db","relationship":"depends_on","attack_probability":0,"blockable":false,"disruption_cost":5,"protocol":"logical","description":"Customer API data dependency"}
+  ]
+}
